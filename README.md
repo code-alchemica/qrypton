@@ -248,9 +248,15 @@ All language bindings share the single audited Rust core through the isolated C1
 
 ## License
 
-Dual-licensed under either of:
+**Qrypton** is **dual-licensed** under `Apache-2.0 OR MIT` — you may choose **either** license (you do **not** need to comply with both) when using, modifying, or distributing this library in open-source or commercial projects:
 
-- **[Apache License, Version 2.0](LICENSE-APACHE)** (`Apache-2.0`)
-- **[MIT License](LICENSE-MIT)** (`MIT`)
+| License | Full Text | When to Choose |
+| :--- | :---: | :--- |
+| **Apache License, Version 2.0** (`Apache-2.0`) | [LICENSE-APACHE](LICENSE-APACHE) | Recommended for enterprise & commercial deployments needing an explicit **patent grant** and patent retaliation protection. |
+| **MIT License** (`MIT`) | [LICENSE-MIT](LICENSE-MIT) | Recommended when you want the shortest, simplest permissive license with minimal notice requirements (e.g., GPLv2-compatible or lightweight embeds). |
 
-at your option.
+**Permissions & Conditions:** Both licenses permit **commercial use, modification, distribution, and private use** with no royalties, provided you retain the copyright and license notice. The software is provided **"AS IS"**, without warranty of any kind.
+
+### Contributions
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in **Qrypton** by you (as defined in the Apache-2.0 license) shall be dual-licensed under both **Apache-2.0** and **MIT**, without any additional terms or conditions.

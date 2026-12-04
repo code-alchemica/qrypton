@@ -133,7 +133,15 @@ Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi ([`cr
 
 ## Lisensi
 
-Dual-licensed (pilih salah satu):
+**Qrypton** menggunakan **dual-license (`Apache-2.0 OR MIT`)** — Anda bebas memilih **salah satu** lisensi berikut (tidak perlu memenuhi keduanya sekaligus) untuk penggunaan, modifikasi, maupun distribusi pada proyek *open-source* maupun komersial:
 
-- **[Apache License, Version 2.0](LICENSE-APACHE)** (`Apache-2.0`)
-- **[MIT License](LICENSE-MIT)** (`MIT`)
+| Lisensi | Teks Lengkap | Kapan Memilih Ini |
+| :--- | :---: | :--- |
+| **Apache License, Version 2.0** (`Apache-2.0`) | [LICENSE-APACHE](LICENSE-APACHE) | Direkomendasikan untuk penggunaan *enterprise* & komersial yang membutuhkan **hibah paten eksplisit (*patent grant*)** dan perlindungan tuntutan paten. |
+| **MIT License** (`MIT`) | [LICENSE-MIT](LICENSE-MIT) | Direkomendasikan jika menginginkan lisensi permisif yang paling singkat dan sederhana (misalnya kompatibilitas GPLv2 atau integrasi ringan). |
+
+**Hak & Ketentuan:** Kedua lisensi mengizinkan **penggunaan komersial, modifikasi, distribusi, dan penggunaan pribadi** secara gratis, selama menyertakan pemberitahuan hak cipta (*copyright*) dan teks lisensi. Library disediakan **"APA ADANYA" (*AS IS*)** tanpa jaminan dalam bentuk apa pun.
+
+### Kontribusi
+
+Kecuali Anda menyatakan sebaliknya secara eksplisit, setiap kontribusi yang dikirimkan untuk dimasukkan ke dalam **Qrypton** (sesuai definisi pada lisensi Apache-2.0) akan otomatis berlisensi ganda (**Apache-2.0** dan **MIT**) tanpa syarat atau ketentuan tambahan.
