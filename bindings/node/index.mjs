@@ -21,6 +21,11 @@ export const Status = Object.freeze({
   CONTEXT_TOO_LONG: 9,
   LIMIT_EXCEEDED: 10,
   INVALID_STATE: 11,
+  CRYPTO_FAILURE: 12,
+  HARDENING_UNAVAILABLE: 13,
+  IO: 14,
+  NULL_POINTER: 15,
+  INTERNAL: 99,
 });
 
 export function version() {
@@ -87,6 +92,20 @@ export class KemSecretKey extends OpaqueHandle {
   get publicKey() {
     return this.#publicKey;
   }
+  exportSeed() {
+    return addon.kemExportSeed(this._raw());
+  }
+  decapsulate(ciphertext) {
+    return addon.kemDecapsulate(this._raw(), ciphertext);
+  }
+}
+
+export function kemPublicKeyFingerprint(publicKey) {
+  return addon.kemFingerprint(publicKey);
+}
+
+export function kemEncapsulate(recipientPk, rng) {
+  return addon.kemEncapsulate(recipientPk, rng._raw());
 }
 
 export class SigningKey extends OpaqueHandle {
@@ -99,8 +118,15 @@ export class SigningKey extends OpaqueHandle {
     const { handle, verifyingKey } = addon.sigGenerate(rng._raw());
     return new SigningKey(handle, verifyingKey);
   }
+  static fromSeed(seed) {
+    const { handle, verifyingKey } = addon.sigFromSeed(seed);
+    return new SigningKey(handle, verifyingKey);
+  }
   get verifyingKey() {
     return this.#verifyingKey;
+  }
+  exportSeed() {
+    return addon.sigExportSeed(this._raw());
   }
   sign(msg, ctx, rng) {
     return addon.sigSign(this._raw(), msg, ctx, rng._raw());
@@ -114,6 +140,9 @@ export function verifySignature(verifyingKey, msg, ctx, signature) {
 export class AeadKey extends OpaqueHandle {
   static generate(rng) {
     return new AeadKey(addon.aeadGenerate(rng._raw()), "QryptonAeadKey");
+  }
+  static fromBytes(keyBytes) {
+    return new AeadKey(addon.aeadFromBytes(keyBytes), "QryptonAeadKey");
   }
   encrypt(plaintext, aad, rng) {
     return addon.aeadEncrypt(this._raw(), plaintext, aad, rng._raw());
@@ -139,6 +168,21 @@ export function openAuthenticated(senderVk, recipientSk, envelope, aad) {
   return addon.openAuthenticated(senderVk, recipientSk._raw(), envelope, aad);
 }
 
+export function sealStreamAuthenticated(senderSk, recipientPk, plaintext, aad, chunkSize, rng) {
+  return addon.sealStreamAuthenticated(
+    senderSk._raw(),
+    recipientPk,
+    plaintext,
+    aad,
+    chunkSize,
+    rng._raw()
+  );
+}
+
+export function openStreamAuthenticated(senderVk, recipientSk, stream, aad) {
+  return addon.openStreamAuthenticated(senderVk, recipientSk._raw(), stream, aad);
+}
+
 export class PendingSession extends OpaqueHandle {
   constructor(handle) {
     super(handle, "QryptonPendingSession");
@@ -162,6 +206,9 @@ export class Session extends OpaqueHandle {
   static respond(responderSk, init, context, rng) {
     const { session, response } = addon.sessionRespond(responderSk._raw(), init, context, rng._raw());
     return { session: new Session(session), response };
+  }
+  get sessionId() {
+    return addon.sessionId(this._raw());
   }
   get epoch() {
     return addon.sessionEpoch(this._raw());

@@ -18,12 +18,14 @@ use qrypton::ratchet::{
 use qrypton::sig::{self, SIGNATURE_LEN, SIGNING_SEED_LEN, VERIFYING_KEY_LEN};
 use qrypton::types::{KEY_LEN, QryptonAeadKey, QryptonCiphertext, QryptonNonce};
 use qrypton::{
-    QryptonError, QryptonKemCiphertext, QryptonPublicKey, QryptonRng, QryptonSecretKey,
-    QryptonSignature, QryptonSigningKey, QryptonVerifyingKey, harden_process, open,
-    open_authenticated, seal, seal_authenticated,
+    QryptonError, QryptonKemCiphertext, QryptonPlaintext, QryptonPublicKey, QryptonRng,
+    QryptonSecretKey, QryptonSignature, QryptonSigningKey, QryptonVerifyingKey, harden_process,
+    open, open_authenticated, open_stream, open_stream_authenticated, seal, seal_authenticated,
+    seal_stream, seal_stream_authenticated,
 };
+use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// C ABI status code (`0` = success).
 pub type QryptonStatus = i32;
@@ -200,6 +202,18 @@ unsafe fn write_buffer(dst: *mut QryptonBuffer, buf: QryptonBuffer) -> Result<()
     let slot = unsafe { mut_from_raw(dst)? };
     *slot = buf;
     Ok(())
+}
+
+unsafe fn write_secret_plaintext(
+    dst: *mut QryptonBuffer,
+    pt: QryptonPlaintext,
+) -> Result<(), QryptonStatus> {
+    if dst.is_null() {
+        return Err(QRYPTON_ERR_NULL_POINTER);
+    }
+    let mut zvec: Zeroizing<Vec<u8>> = pt.into_zeroizing_vec();
+    let owned = core::mem::take(&mut *zvec);
+    unsafe { write_buffer(dst, QryptonBuffer::from_vec(owned, true)) }
 }
 
 unsafe fn write_out_handle<T>(dst: *mut *mut T, val: T) -> Result<(), QryptonStatus> {
@@ -397,6 +411,9 @@ pub unsafe extern "C" fn qrypton_kem_secret_export_seed(
     out_seed: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_seed.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let sk_h = unsafe { ref_from_raw(sk)? };
         let seed = sk_h.0.export_seed().map_err(map_err)?;
         unsafe { write_fixed::<SECRET_SEED_LEN>(out_seed, &seed) }
@@ -413,6 +430,9 @@ pub unsafe extern "C" fn qrypton_kem_public_key_export(
     out_pk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_pk.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let sk_h = unsafe { ref_from_raw(sk)? };
         let pk_bytes = sk_h.0.public_key().to_bytes();
         unsafe { write_fixed::<PUBLIC_KEY_LEN>(out_pk, &pk_bytes) }
@@ -429,6 +449,9 @@ pub unsafe extern "C" fn qrypton_kem_public_key_fingerprint(
     out_fp: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_fp.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let pk_slice = unsafe { slice_from_raw(pk, PUBLIC_KEY_LEN)? };
         let parsed = QryptonPublicKey::from_bytes(pk_slice).map_err(map_err)?;
         let fp = parsed.fingerprint();
@@ -561,6 +584,9 @@ pub unsafe extern "C" fn qrypton_sig_secret_export_seed(
     out_seed: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_seed.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let sk_h = unsafe { ref_from_raw(sk)? };
         let seed = sk_h.0.export_seed();
         unsafe { write_fixed::<SIGNING_SEED_LEN>(out_seed, &seed) }
@@ -577,6 +603,9 @@ pub unsafe extern "C" fn qrypton_sig_verifying_key_export(
     out_vk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_vk.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let sk_h = unsafe { ref_from_raw(sk)? };
         let vk_bytes = sk_h.0.verifying_key().to_bytes();
         let vk_dst = unsafe { mut_slice_from_raw(out_vk, VERIFYING_KEY_LEN)? };
@@ -716,6 +745,9 @@ pub unsafe extern "C" fn qrypton_aead_encrypt(
     out_ciphertext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_ciphertext.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let key_h = unsafe { ref_from_raw(key)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
@@ -741,15 +773,16 @@ pub unsafe extern "C" fn qrypton_aead_decrypt(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_plaintext.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let key_h = unsafe { ref_from_raw(key)? };
         let ct_s = unsafe { slice_from_raw(ciphertext, ciphertext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
 
         let ct = QryptonCiphertext::from_bytes(ct_s).map_err(map_err)?;
         let pt = aead::decrypt(&key_h.0, &ct, aad_s).map_err(map_err)?;
-        let mut owned = Vec::with_capacity(pt.len());
-        owned.extend_from_slice(pt.as_slice());
-        unsafe { write_buffer(out_plaintext, QryptonBuffer::from_vec(owned, true)) }
+        unsafe { write_secret_plaintext(out_plaintext, pt) }
     })
 }
 
@@ -785,6 +818,9 @@ pub unsafe extern "C" fn qrypton_seal(
     out_envelope: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_envelope.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
@@ -810,14 +846,15 @@ pub unsafe extern "C" fn qrypton_open(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_plaintext.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
         let env_s = unsafe { slice_from_raw(envelope, envelope_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
 
         let pt = open(&sk_h.0, env_s, aad_s).map_err(map_err)?;
-        let mut owned = Vec::with_capacity(pt.len());
-        owned.extend_from_slice(pt.as_slice());
-        unsafe { write_buffer(out_plaintext, QryptonBuffer::from_vec(owned, true)) }
+        unsafe { write_secret_plaintext(out_plaintext, pt) }
     })
 }
 
@@ -837,6 +874,9 @@ pub unsafe extern "C" fn qrypton_seal_authenticated(
     out_envelope: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_envelope.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let sk_h = unsafe { ref_from_raw(sender_sk)? };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
@@ -864,6 +904,9 @@ pub unsafe extern "C" fn qrypton_open_authenticated(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_plaintext.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let vk_s = unsafe { slice_from_raw(sender_vk, VERIFYING_KEY_LEN)? };
         let vk = QryptonVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
@@ -871,8 +914,145 @@ pub unsafe extern "C" fn qrypton_open_authenticated(
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
 
         let pt = open_authenticated(&vk, &sk_h.0, env_s, aad_s).map_err(map_err)?;
-        let mut owned = Vec::with_capacity(pt.len());
-        owned.extend_from_slice(pt.as_slice());
+        unsafe { write_secret_plaintext(out_plaintext, pt) }
+    })
+}
+
+/// Seal a chunked hybrid STREAM envelope (`CipherSuite::HybridStream = 0x0003`) in memory.
+///
+/// # Safety
+/// All pointers must be valid; `out_stream` must be freed via [`qrypton_buffer_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_seal_stream(
+    recipient_pk: *const u8,
+    plaintext: *const u8,
+    plaintext_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    chunk_size: u32,
+    rng: *mut QryptonRngHandle,
+    out_stream: *mut QryptonBuffer,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_stream.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
+        let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
+        let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+
+        let mut wire = Vec::new();
+        let _ = seal_stream(&pk, aad_s, chunk_size, &mut rng_h.0, &mut Cursor::new(pt), &mut wire)
+            .map_err(map_err)?;
+        unsafe { write_buffer(out_stream, QryptonBuffer::from_vec(wire, false)) }
+    })
+}
+
+/// Open a chunked hybrid STREAM envelope (`CipherSuite::HybridStream = 0x0003`) into a zeroizing buffer.
+///
+/// # Safety
+/// All pointers must be valid; `out_plaintext` must be freed via [`qrypton_buffer_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_open_stream(
+    recipient_sk: *const QryptonKemSecretKeyHandle,
+    stream: *const u8,
+    stream_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    out_plaintext: *mut QryptonBuffer,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_plaintext.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let sk_h = unsafe { ref_from_raw(recipient_sk)? };
+        let st_s = unsafe { slice_from_raw(stream, stream_len)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+
+        let mut plain = Zeroizing::new(Vec::new());
+        let res = open_stream(&sk_h.0, aad_s, &mut Cursor::new(st_s), &mut *plain);
+        if let Err(err) = res {
+            return Err(map_err(err));
+        }
+        let owned = core::mem::take(&mut *plain);
+        unsafe { write_buffer(out_plaintext, QryptonBuffer::from_vec(owned, true)) }
+    })
+}
+
+/// Signcrypt a chunked hybrid STREAM envelope (`CipherSuite::HybridStreamAuthenticated = 0x0005`).
+///
+/// # Safety
+/// All pointers must be valid; `out_stream` must be freed via [`qrypton_buffer_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_seal_stream_authenticated(
+    sender_sk: *const QryptonSigningKeyHandle,
+    recipient_pk: *const u8,
+    plaintext: *const u8,
+    plaintext_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    chunk_size: u32,
+    rng: *mut QryptonRngHandle,
+    out_stream: *mut QryptonBuffer,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_stream.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let sk_h = unsafe { ref_from_raw(sender_sk)? };
+        let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
+        let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
+        let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+
+        let mut wire = Vec::new();
+        let _ = seal_stream_authenticated(
+            &sk_h.0,
+            &pk,
+            aad_s,
+            chunk_size,
+            &mut rng_h.0,
+            &mut Cursor::new(pt),
+            &mut wire,
+        )
+        .map_err(map_err)?;
+        unsafe { write_buffer(out_stream, QryptonBuffer::from_vec(wire, false)) }
+    })
+}
+
+/// Verify-before-Decrypt an authenticated hybrid STREAM envelope into a zeroizing buffer.
+///
+/// # Safety
+/// All pointers must be valid; `out_plaintext` must be freed via [`qrypton_buffer_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_open_stream_authenticated(
+    sender_vk: *const u8,
+    recipient_sk: *const QryptonKemSecretKeyHandle,
+    stream: *const u8,
+    stream_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    out_plaintext: *mut QryptonBuffer,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_plaintext.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let vk_s = unsafe { slice_from_raw(sender_vk, VERIFYING_KEY_LEN)? };
+        let vk = QryptonVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
+        let sk_h = unsafe { ref_from_raw(recipient_sk)? };
+        let st_s = unsafe { slice_from_raw(stream, stream_len)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+
+        let mut plain = Zeroizing::new(Vec::new());
+        let res = open_stream_authenticated(&vk, &sk_h.0, aad_s, &mut Cursor::new(st_s), &mut *plain);
+        if let Err(err) = res {
+            return Err(map_err(err));
+        }
+        let owned = core::mem::take(&mut *plain);
         unsafe { write_buffer(out_plaintext, QryptonBuffer::from_vec(owned, true)) }
     })
 }
@@ -999,6 +1179,9 @@ pub unsafe extern "C" fn qrypton_session_id(
     out_session_id: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_session_id.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let s = unsafe { ref_from_raw(session)? };
         unsafe { write_fixed::<32>(out_session_id, s.0.session_id()) }
     })
@@ -1014,6 +1197,9 @@ pub unsafe extern "C" fn qrypton_session_epoch(
     out_epoch: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_epoch.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let s = unsafe { ref_from_raw(session)? };
         let slot = unsafe { mut_from_raw(out_epoch)? };
         *slot = s.0.epoch();
@@ -1035,6 +1221,9 @@ pub unsafe extern "C" fn qrypton_session_encrypt(
     out_wire: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_wire.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let s = unsafe { mut_from_raw(session)? };
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1058,6 +1247,9 @@ pub unsafe extern "C" fn qrypton_session_ratchet_send(
     out_wire: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_wire.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let s = unsafe { mut_from_raw(session)? };
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1081,13 +1273,14 @@ pub unsafe extern "C" fn qrypton_session_decrypt(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if out_plaintext.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
         let s = unsafe { mut_from_raw(session)? };
         let wire_s = unsafe { slice_from_raw(wire, wire_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
         let pt = s.0.decrypt_message(wire_s, aad_s).map_err(map_err)?;
-        let mut owned = Vec::with_capacity(pt.len());
-        owned.extend_from_slice(pt.as_slice());
-        unsafe { write_buffer(out_plaintext, QryptonBuffer::from_vec(owned, true)) }
+        unsafe { write_secret_plaintext(out_plaintext, pt) }
     })
 }
 

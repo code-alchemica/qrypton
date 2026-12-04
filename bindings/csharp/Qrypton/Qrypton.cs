@@ -44,6 +44,48 @@ internal struct QryptonBuffer
     public byte IsSecret;
 }
 
+internal struct SafeHandleLease : IDisposable
+{
+    private readonly SafeHandle _handle;
+    private bool _added;
+
+    public IntPtr Ptr { get; }
+
+    public SafeHandleLease(SafeHandle handle)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        _handle = handle;
+        _added = false;
+        if (handle.IsInvalid || handle.IsClosed)
+        {
+            throw new QryptonException(QryptonStatus.InvalidState, "qrypton: handle closed");
+        }
+        try
+        {
+            handle.DangerousAddRef(ref _added);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new QryptonException(QryptonStatus.InvalidState, "qrypton: handle closed");
+        }
+        Ptr = handle.DangerousGetHandle();
+        if (Ptr == IntPtr.Zero)
+        {
+            Dispose();
+            throw new QryptonException(QryptonStatus.InvalidState, "qrypton: handle closed");
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_added)
+        {
+            _added = false;
+            _handle.DangerousRelease();
+        }
+    }
+}
+
 internal static partial class Native
 {
     private const string LibName = "qrypton_ffi";
@@ -83,18 +125,26 @@ internal static partial class Native
     [DllImport(LibName)] internal static extern void qrypton_buffer_free(ref QryptonBuffer buf);
 
     [DllImport(LibName)] internal static extern int qrypton_rng_new(out IntPtr outRng);
+    [DllImport(LibName)] internal static extern int qrypton_rng_fill(IntPtr rng, byte[] outBuf, nuint len);
     [DllImport(LibName)] internal static extern void qrypton_rng_free(IntPtr rng);
 
     [DllImport(LibName)] internal static extern int qrypton_kem_keypair_generate(IntPtr rng, out IntPtr outSk, byte[] outPk);
     [DllImport(LibName)] internal static extern int qrypton_kem_secret_from_seed(byte[] seed, out IntPtr outSk, byte[] outPk);
+    [DllImport(LibName)] internal static extern int qrypton_kem_secret_export_seed(IntPtr sk, byte[] outSeed);
+    [DllImport(LibName)] internal static extern int qrypton_kem_public_key_fingerprint(byte[] pk, byte[] outFp);
+    [DllImport(LibName)] internal static extern int qrypton_kem_encapsulate(byte[] pk, IntPtr rng, byte[] outCt, byte[] outSs);
+    [DllImport(LibName)] internal static extern int qrypton_kem_decapsulate(IntPtr sk, byte[] ct, byte[] outSs);
     [DllImport(LibName)] internal static extern void qrypton_kem_secret_free(IntPtr sk);
 
     [DllImport(LibName)] internal static extern int qrypton_sig_keypair_generate(IntPtr rng, out IntPtr outSk, byte[] outVk);
+    [DllImport(LibName)] internal static extern int qrypton_sig_secret_from_seed(byte[] seed, out IntPtr outSk, byte[] outVk);
+    [DllImport(LibName)] internal static extern int qrypton_sig_secret_export_seed(IntPtr sk, byte[] outSeed);
     [DllImport(LibName)] internal static extern int qrypton_sig_sign(IntPtr sk, byte[]? msg, nuint msgLen, byte[]? ctx, nuint ctxLen, IntPtr rng, byte[] outSig);
     [DllImport(LibName)] internal static extern int qrypton_sig_verify(byte[] vk, byte[]? msg, nuint msgLen, byte[]? ctx, nuint ctxLen, byte[] sig);
     [DllImport(LibName)] internal static extern void qrypton_sig_secret_free(IntPtr sk);
 
     [DllImport(LibName)] internal static extern int qrypton_aead_key_generate(IntPtr rng, out IntPtr outKey);
+    [DllImport(LibName)] internal static extern int qrypton_aead_key_from_bytes(byte[] keyBytes, out IntPtr outKey);
     [DllImport(LibName)] internal static extern int qrypton_aead_encrypt(IntPtr key, IntPtr rng, byte[]? pt, nuint ptLen, byte[]? aad, nuint aadLen, out QryptonBuffer outCt);
     [DllImport(LibName)] internal static extern int qrypton_aead_decrypt(IntPtr key, byte[]? ct, nuint ctLen, byte[]? aad, nuint aadLen, out QryptonBuffer outPt);
     [DllImport(LibName)] internal static extern void qrypton_aead_key_free(IntPtr key);
@@ -103,11 +153,14 @@ internal static partial class Native
     [DllImport(LibName)] internal static extern int qrypton_open(IntPtr sk, byte[]? env, nuint envLen, byte[]? aad, nuint aadLen, out QryptonBuffer outPt);
     [DllImport(LibName)] internal static extern int qrypton_seal_authenticated(IntPtr senderSk, byte[] pk, byte[]? pt, nuint ptLen, byte[]? aad, nuint aadLen, IntPtr rng, out QryptonBuffer outEnv);
     [DllImport(LibName)] internal static extern int qrypton_open_authenticated(byte[] senderVk, IntPtr recipientSk, byte[]? env, nuint envLen, byte[]? aad, nuint aadLen, out QryptonBuffer outPt);
+    [DllImport(LibName)] internal static extern int qrypton_seal_stream_authenticated(IntPtr senderSk, byte[] pk, byte[]? pt, nuint ptLen, byte[]? aad, nuint aadLen, uint chunkSize, IntPtr rng, out QryptonBuffer outStream);
+    [DllImport(LibName)] internal static extern int qrypton_open_stream_authenticated(byte[] senderVk, IntPtr recipientSk, byte[]? stream, nuint streamLen, byte[]? aad, nuint aadLen, out QryptonBuffer outPt);
 
     [DllImport(LibName)] internal static extern int qrypton_session_initiate(byte[] pk, byte[]? ctx, nuint ctxLen, IntPtr rng, out IntPtr outPending, byte[] outInit);
     [DllImport(LibName)] internal static extern int qrypton_session_respond(IntPtr sk, byte[] init, byte[]? ctx, nuint ctxLen, IntPtr rng, out IntPtr outSess, byte[] outResp);
     [DllImport(LibName)] internal static extern int qrypton_session_pending_finish(ref IntPtr pendingPtr, byte[] resp, out IntPtr outSess);
     [DllImport(LibName)] internal static extern void qrypton_session_pending_free(IntPtr pending);
+    [DllImport(LibName)] internal static extern int qrypton_session_id(IntPtr sess, byte[] outSid);
     [DllImport(LibName)] internal static extern int qrypton_session_epoch(IntPtr sess, out ulong outEpoch);
     [DllImport(LibName)] internal static extern int qrypton_session_encrypt(IntPtr sess, byte[]? pt, nuint ptLen, byte[]? aad, nuint aadLen, out QryptonBuffer outWire);
     [DllImport(LibName)] internal static extern int qrypton_session_ratchet_send(IntPtr sess, byte[]? pt, nuint ptLen, byte[]? aad, nuint aadLen, IntPtr rng, out QryptonBuffer outWire);
@@ -142,9 +195,15 @@ internal static partial class Native
 public static class QryptonCrypto
 {
     public const int KemPublicKeyLen = 1600;
+    public const int KemCiphertextLen = 1600;
     public const int KemSecretSeedLen = 96;
+    public const int SharedSecretLen = 32;
     public const int VerifyingKeyLen = 2624;
     public const int SignatureLen = 4691;
+    public const int SigSecretSeedLen = 64;
+    public const int AeadKeyLen = 32;
+    public const int FingerprintLen = 32;
+    public const int SessionIdLen = 32;
     public const int HandshakeInitLen = 3200;
     public const int HandshakeResponseLen = 3200;
 
@@ -155,6 +214,26 @@ public static class QryptonCrypto
     public static void SecureZero(byte[] buffer)
     {
         if (buffer.Length > 0) Native.qrypton_secure_zero(buffer, (nuint)buffer.Length);
+    }
+
+    public static byte[] KemPublicKeyFingerprint(byte[] pk)
+    {
+        if (pk.Length != KemPublicKeyLen)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        byte[] fp = new byte[FingerprintLen];
+        Native.Check(Native.qrypton_kem_public_key_fingerprint(pk, fp));
+        return fp;
+    }
+
+    public static (byte[] Ciphertext, byte[] SharedSecret) KemEncapsulate(byte[] recipientPk, Rng rng)
+    {
+        if (recipientPk.Length != KemPublicKeyLen)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var rngLease = new SafeHandleLease(rng);
+        byte[] ct = new byte[KemCiphertextLen];
+        byte[] ss = new byte[SharedSecretLen];
+        Native.Check(Native.qrypton_kem_encapsulate(recipientPk, rngLease.Ptr, ct, ss));
+        return (ct, ss);
     }
 
     public static void VerifySignature(byte[] vk, byte[] msg, byte[] ctx, byte[] sig)
@@ -168,15 +247,17 @@ public static class QryptonCrypto
     {
         if (recipientPk.Length != KemPublicKeyLen)
             throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var rngLease = new SafeHandleLease(rng);
         Native.Check(Native.qrypton_seal(
-            recipientPk, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, rng.DangerousGetHandle(), out var buf));
+            recipientPk, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, rngLease.Ptr, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 
     public static byte[] Open(KemSecretKey recipientSk, byte[] envelope, byte[] aad)
     {
+        using var skLease = new SafeHandleLease(recipientSk);
         Native.Check(Native.qrypton_open(
-            recipientSk.DangerousGetHandle(), envelope, (nuint)envelope.Length, aad, (nuint)aad.Length, out var buf));
+            skLease.Ptr, envelope, (nuint)envelope.Length, aad, (nuint)aad.Length, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 
@@ -184,8 +265,10 @@ public static class QryptonCrypto
     {
         if (recipientPk.Length != KemPublicKeyLen)
             throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var skLease = new SafeHandleLease(senderSk);
+        using var rngLease = new SafeHandleLease(rng);
         Native.Check(Native.qrypton_seal_authenticated(
-            senderSk.DangerousGetHandle(), recipientPk, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, rng.DangerousGetHandle(), out var buf));
+            skLease.Ptr, recipientPk, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, rngLease.Ptr, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 
@@ -193,8 +276,30 @@ public static class QryptonCrypto
     {
         if (senderVk.Length != VerifyingKeyLen)
             throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var skLease = new SafeHandleLease(recipientSk);
         Native.Check(Native.qrypton_open_authenticated(
-            senderVk, recipientSk.DangerousGetHandle(), envelope, (nuint)envelope.Length, aad, (nuint)aad.Length, out var buf));
+            senderVk, skLease.Ptr, envelope, (nuint)envelope.Length, aad, (nuint)aad.Length, out var buf));
+        return Native.TakeBuffer(ref buf);
+    }
+
+    public static byte[] SealStreamAuthenticated(SigningKey senderSk, byte[] recipientPk, byte[] plaintext, byte[] aad, uint chunkSize, Rng rng)
+    {
+        if (recipientPk.Length != KemPublicKeyLen)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var skLease = new SafeHandleLease(senderSk);
+        using var rngLease = new SafeHandleLease(rng);
+        Native.Check(Native.qrypton_seal_stream_authenticated(
+            skLease.Ptr, recipientPk, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, chunkSize, rngLease.Ptr, out var buf));
+        return Native.TakeBuffer(ref buf);
+    }
+
+    public static byte[] OpenStreamAuthenticated(byte[] senderVk, KemSecretKey recipientSk, byte[] stream, byte[] aad)
+    {
+        if (senderVk.Length != VerifyingKeyLen)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var skLease = new SafeHandleLease(recipientSk);
+        Native.Check(Native.qrypton_open_stream_authenticated(
+            senderVk, skLease.Ptr, stream, (nuint)stream.Length, aad, (nuint)aad.Length, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 }
@@ -205,6 +310,17 @@ public sealed class Rng : SafeHandleZeroOrMinusOneIsInvalid
     {
         Native.Check(Native.qrypton_rng_new(out IntPtr h));
         SetHandle(h);
+    }
+
+    public byte[] RandomBytes(int length)
+    {
+        if (length < 0)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        byte[] outBuf = new byte[length];
+        if (length == 0) return outBuf;
+        using var lease = new SafeHandleLease(this);
+        Native.Check(Native.qrypton_rng_fill(lease.Ptr, outBuf, (nuint)length));
+        return outBuf;
     }
 
     protected override bool ReleaseHandle()
@@ -218,18 +334,20 @@ public sealed class Rng : SafeHandleZeroOrMinusOneIsInvalid
 
 public sealed class KemSecretKey : SafeHandleZeroOrMinusOneIsInvalid
 {
-    public byte[] PublicKey { get; }
+    private readonly byte[] _publicKey;
+    public byte[] PublicKey => (byte[])_publicKey.Clone();
 
     private KemSecretKey(IntPtr h, byte[] pk) : base(true)
     {
         SetHandle(h);
-        PublicKey = pk;
+        _publicKey = pk;
     }
 
     public static KemSecretKey Generate(Rng rng)
     {
+        using var rngLease = new SafeHandleLease(rng);
         byte[] pk = new byte[QryptonCrypto.KemPublicKeyLen];
-        Native.Check(Native.qrypton_kem_keypair_generate(rng.DangerousGetHandle(), out IntPtr h, pk));
+        Native.Check(Native.qrypton_kem_keypair_generate(rngLease.Ptr, out IntPtr h, pk));
         return new KemSecretKey(h, pk);
     }
 
@@ -240,6 +358,24 @@ public sealed class KemSecretKey : SafeHandleZeroOrMinusOneIsInvalid
         byte[] pk = new byte[QryptonCrypto.KemPublicKeyLen];
         Native.Check(Native.qrypton_kem_secret_from_seed(seed, out IntPtr h, pk));
         return new KemSecretKey(h, pk);
+    }
+
+    public byte[] ExportSeed()
+    {
+        using var lease = new SafeHandleLease(this);
+        byte[] seed = new byte[QryptonCrypto.KemSecretSeedLen];
+        Native.Check(Native.qrypton_kem_secret_export_seed(lease.Ptr, seed));
+        return seed;
+    }
+
+    public byte[] Decapsulate(byte[] ciphertext)
+    {
+        if (ciphertext.Length != QryptonCrypto.KemCiphertextLen)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var lease = new SafeHandleLease(this);
+        byte[] ss = new byte[QryptonCrypto.SharedSecretLen];
+        Native.Check(Native.qrypton_kem_decapsulate(lease.Ptr, ciphertext, ss));
+        return ss;
     }
 
     protected override bool ReleaseHandle()
@@ -253,25 +389,46 @@ public sealed class KemSecretKey : SafeHandleZeroOrMinusOneIsInvalid
 
 public sealed class SigningKey : SafeHandleZeroOrMinusOneIsInvalid
 {
-    public byte[] VerifyingKey { get; }
+    private readonly byte[] _verifyingKey;
+    public byte[] VerifyingKey => (byte[])_verifyingKey.Clone();
 
     private SigningKey(IntPtr h, byte[] vk) : base(true)
     {
         SetHandle(h);
-        VerifyingKey = vk;
+        _verifyingKey = vk;
     }
 
     public static SigningKey Generate(Rng rng)
     {
+        using var rngLease = new SafeHandleLease(rng);
         byte[] vk = new byte[QryptonCrypto.VerifyingKeyLen];
-        Native.Check(Native.qrypton_sig_keypair_generate(rng.DangerousGetHandle(), out IntPtr h, vk));
+        Native.Check(Native.qrypton_sig_keypair_generate(rngLease.Ptr, out IntPtr h, vk));
         return new SigningKey(h, vk);
+    }
+
+    public static SigningKey FromSeed(byte[] seed)
+    {
+        if (seed.Length != QryptonCrypto.SigSecretSeedLen)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        byte[] vk = new byte[QryptonCrypto.VerifyingKeyLen];
+        Native.Check(Native.qrypton_sig_secret_from_seed(seed, out IntPtr h, vk));
+        return new SigningKey(h, vk);
+    }
+
+    public byte[] ExportSeed()
+    {
+        using var lease = new SafeHandleLease(this);
+        byte[] seed = new byte[QryptonCrypto.SigSecretSeedLen];
+        Native.Check(Native.qrypton_sig_secret_export_seed(lease.Ptr, seed));
+        return seed;
     }
 
     public byte[] Sign(byte[] msg, byte[] ctx, Rng rng)
     {
+        using var skLease = new SafeHandleLease(this);
+        using var rngLease = new SafeHandleLease(rng);
         byte[] sig = new byte[QryptonCrypto.SignatureLen];
-        Native.Check(Native.qrypton_sig_sign(handle, msg, (nuint)msg.Length, ctx, (nuint)ctx.Length, rng.DangerousGetHandle(), sig));
+        Native.Check(Native.qrypton_sig_sign(skLease.Ptr, msg, (nuint)msg.Length, ctx, (nuint)ctx.Length, rngLease.Ptr, sig));
         return sig;
     }
 
@@ -290,19 +447,31 @@ public sealed class AeadKey : SafeHandleZeroOrMinusOneIsInvalid
 
     public static AeadKey Generate(Rng rng)
     {
-        Native.Check(Native.qrypton_aead_key_generate(rng.DangerousGetHandle(), out IntPtr h));
+        using var rngLease = new SafeHandleLease(rng);
+        Native.Check(Native.qrypton_aead_key_generate(rngLease.Ptr, out IntPtr h));
+        return new AeadKey(h);
+    }
+
+    public static AeadKey FromBytes(byte[] keyBytes)
+    {
+        if (keyBytes.Length != QryptonCrypto.AeadKeyLen)
+            throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        Native.Check(Native.qrypton_aead_key_from_bytes(keyBytes, out IntPtr h));
         return new AeadKey(h);
     }
 
     public byte[] Encrypt(byte[] plaintext, byte[] aad, Rng rng)
     {
-        Native.Check(Native.qrypton_aead_encrypt(handle, rng.DangerousGetHandle(), plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, out var buf));
+        using var keyLease = new SafeHandleLease(this);
+        using var rngLease = new SafeHandleLease(rng);
+        Native.Check(Native.qrypton_aead_encrypt(keyLease.Ptr, rngLease.Ptr, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 
     public byte[] Decrypt(byte[] ciphertext, byte[] aad)
     {
-        Native.Check(Native.qrypton_aead_decrypt(handle, ciphertext, (nuint)ciphertext.Length, aad, (nuint)aad.Length, out var buf));
+        using var keyLease = new SafeHandleLease(this);
+        Native.Check(Native.qrypton_aead_decrypt(keyLease.Ptr, ciphertext, (nuint)ciphertext.Length, aad, (nuint)aad.Length, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 
@@ -323,7 +492,11 @@ public sealed class PendingSession : SafeHandleZeroOrMinusOneIsInvalid
     {
         if (response.Length != QryptonCrypto.HandshakeResponseLen)
             throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
-        IntPtr raw = handle;
+        IntPtr raw;
+        using (var lease = new SafeHandleLease(this))
+        {
+            raw = lease.Ptr;
+        }
         SetHandleAsInvalid();
         Native.Check(Native.qrypton_session_pending_finish(ref raw, response, out IntPtr sess));
         return new Session(sess);
@@ -344,8 +517,9 @@ public sealed class Session : SafeHandleZeroOrMinusOneIsInvalid
     {
         if (responderPk.Length != QryptonCrypto.KemPublicKeyLen)
             throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var rngLease = new SafeHandleLease(rng);
         byte[] init = new byte[QryptonCrypto.HandshakeInitLen];
-        Native.Check(Native.qrypton_session_initiate(responderPk, context, (nuint)context.Length, rng.DangerousGetHandle(), out IntPtr p, init));
+        Native.Check(Native.qrypton_session_initiate(responderPk, context, (nuint)context.Length, rngLease.Ptr, out IntPtr p, init));
         return (new PendingSession(p), init);
     }
 
@@ -353,35 +527,53 @@ public sealed class Session : SafeHandleZeroOrMinusOneIsInvalid
     {
         if (init.Length != QryptonCrypto.HandshakeInitLen)
             throw new QryptonException(QryptonStatus.InvalidLength, "qrypton: invalid length");
+        using var skLease = new SafeHandleLease(responderSk);
+        using var rngLease = new SafeHandleLease(rng);
         byte[] resp = new byte[QryptonCrypto.HandshakeResponseLen];
-        Native.Check(Native.qrypton_session_respond(responderSk.DangerousGetHandle(), init, context, (nuint)context.Length, rng.DangerousGetHandle(), out IntPtr s, resp));
+        Native.Check(Native.qrypton_session_respond(skLease.Ptr, init, context, (nuint)context.Length, rngLease.Ptr, out IntPtr s, resp));
         return (new Session(s), resp);
+    }
+
+    public byte[] SessionId
+    {
+        get
+        {
+            using var lease = new SafeHandleLease(this);
+            byte[] sid = new byte[QryptonCrypto.SessionIdLen];
+            Native.Check(Native.qrypton_session_id(lease.Ptr, sid));
+            return sid;
+        }
     }
 
     public ulong Epoch
     {
         get
         {
-            Native.Check(Native.qrypton_session_epoch(handle, out ulong ep));
+            using var lease = new SafeHandleLease(this);
+            Native.Check(Native.qrypton_session_epoch(lease.Ptr, out ulong ep));
             return ep;
         }
     }
 
     public byte[] Encrypt(byte[] plaintext, byte[] aad)
     {
-        Native.Check(Native.qrypton_session_encrypt(handle, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, out var buf));
+        using var lease = new SafeHandleLease(this);
+        Native.Check(Native.qrypton_session_encrypt(lease.Ptr, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 
     public byte[] RatchetSend(byte[] plaintext, byte[] aad, Rng rng)
     {
-        Native.Check(Native.qrypton_session_ratchet_send(handle, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, rng.DangerousGetHandle(), out var buf));
+        using var sessLease = new SafeHandleLease(this);
+        using var rngLease = new SafeHandleLease(rng);
+        Native.Check(Native.qrypton_session_ratchet_send(sessLease.Ptr, plaintext, (nuint)plaintext.Length, aad, (nuint)aad.Length, rngLease.Ptr, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 
     public byte[] Decrypt(byte[] wire, byte[] aad)
     {
-        Native.Check(Native.qrypton_session_decrypt(handle, wire, (nuint)wire.Length, aad, (nuint)aad.Length, out var buf));
+        using var lease = new SafeHandleLease(this);
+        Native.Check(Native.qrypton_session_decrypt(lease.Ptr, wire, (nuint)wire.Length, aad, (nuint)aad.Length, out var buf));
         return Native.TakeBuffer(ref buf);
     }
 

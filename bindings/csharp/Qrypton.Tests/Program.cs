@@ -24,6 +24,21 @@ Check(pt.SequenceEqual(msg), "envelope roundtrip mismatch");
 QryptonCrypto.SecureZero(pt);
 Check(pt.All(b => b == 0), "secure zero failed");
 
+// Verify anonymous seal/open & authenticated STREAM roundtrip
+byte[] anonEnv = QryptonCrypto.Seal(bobSk.PublicKey, msg, aad, rng);
+Check(QryptonCrypto.Open(bobSk, anonEnv, aad).SequenceEqual(msg), "anon roundtrip mismatch");
+
+byte[] streamWire = QryptonCrypto.SealStreamAuthenticated(aliceSk, bobSk.PublicKey, msg, aad, 1024, rng);
+Check(QryptonCrypto.OpenStreamAuthenticated(aliceSk.VerifyingKey, bobSk, streamWire, aad).SequenceEqual(msg), "auth stream roundtrip mismatch");
+
+// Verify Use-After-Dispose throws InvalidState instead of Use-After-Free
+var tempKey = AeadKey.Generate(rng);
+tempKey.Dispose();
+bool closedThrew = false;
+try { tempKey.Encrypt(msg, aad, rng); }
+catch (QryptonException e) { Check(e.Status == QryptonStatus.InvalidState, "expected InvalidState after Dispose"); closedThrew = true; }
+Check(closedThrew, "disposed handle must throw InvalidState");
+
 env[^2] ^= 0x01;
 bool threw = false;
 try

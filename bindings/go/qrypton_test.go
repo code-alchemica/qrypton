@@ -51,6 +51,16 @@ func TestQryptonGoBinding(t *testing.T) {
 	}
 	qrypton.SecureZero(pt)
 
+	stWire, err := qrypton.SealStreamAuthenticated(aliceSK, bobSK.PublicKey(), msg, aad, 1024, rng)
+	if err != nil {
+		t.Fatalf("SealStreamAuthenticated failed: %v", err)
+	}
+	stPt, err := qrypton.OpenStreamAuthenticated(aliceSK.VerifyingKey(), bobSK, stWire, aad)
+	if err != nil || !bytes.Equal(stPt, msg) {
+		t.Fatalf("OpenStreamAuthenticated failed: %v", err)
+	}
+	qrypton.SecureZero(stPt)
+
 	env[len(env)-5] ^= 0x01
 	if _, err := qrypton.OpenAuthenticated(aliceSK.VerifyingKey(), bobSK, env, aad); !errors.Is(err, qrypton.ErrVerificationFailed) {
 		t.Fatalf("expected ErrVerificationFailed, got %v", err)

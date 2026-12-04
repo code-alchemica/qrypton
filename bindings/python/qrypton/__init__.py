@@ -18,6 +18,7 @@ from ctypes import (
     c_int32,
     c_size_t,
     c_uint8,
+    c_uint32,
     c_uint64,
     c_void_p,
 )
@@ -250,6 +251,30 @@ _LIB.qrypton_seal_authenticated.argtypes = [
 
 _LIB.qrypton_open_authenticated.restype = c_int32
 _LIB.qrypton_open_authenticated.argtypes = [
+    c_void_p,
+    c_void_p,
+    c_void_p,
+    c_size_t,
+    c_void_p,
+    c_size_t,
+    POINTER(_QryptonBuffer),
+]
+
+_LIB.qrypton_seal_stream_authenticated.restype = c_int32
+_LIB.qrypton_seal_stream_authenticated.argtypes = [
+    c_void_p,
+    c_void_p,
+    c_void_p,
+    c_size_t,
+    c_void_p,
+    c_size_t,
+    c_uint32,
+    c_void_p,
+    POINTER(_QryptonBuffer),
+]
+
+_LIB.qrypton_open_stream_authenticated.restype = c_int32
+_LIB.qrypton_open_stream_authenticated.argtypes = [
     c_void_p,
     c_void_p,
     c_void_p,
@@ -624,6 +649,43 @@ def open_authenticated(
     _check(
         _LIB.qrypton_open_authenticated(
             vk, recipient_sk._raw(), env_p, env_n, aad_p, aad_n, byref(out)
+        )
+    )
+    return _take_buffer(out)
+
+
+def seal_stream_authenticated(
+    sender_sk: SigningKey,
+    recipient_pk: bytes,
+    plaintext: bytes,
+    aad: bytes,
+    chunk_size: int,
+    rng: Rng,
+) -> bytes:
+    """Signcrypt a chunked STREAM envelope (Suite 0x0005)."""
+    pk = _check_len(recipient_pk, KEM_PUBLIC_KEY_LEN)
+    pt_p, pt_n = _as_buf(plaintext)
+    aad_p, aad_n = _as_buf(aad)
+    out = _QryptonBuffer()
+    _check(
+        _LIB.qrypton_seal_stream_authenticated(
+            sender_sk._raw(), pk, pt_p, pt_n, aad_p, aad_n, chunk_size, rng._raw(), byref(out)
+        )
+    )
+    return _take_buffer(out)
+
+
+def open_stream_authenticated(
+    sender_vk: bytes, recipient_sk: KemSecretKey, stream: bytes, aad: bytes
+) -> bytes:
+    """Verify-before-Decrypt an authenticated hybrid STREAM envelope (Suite 0x0005)."""
+    vk = _check_len(sender_vk, SIG_VERIFYING_KEY_LEN)
+    st_p, st_n = _as_buf(stream)
+    aad_p, aad_n = _as_buf(aad)
+    out = _QryptonBuffer()
+    _check(
+        _LIB.qrypton_open_stream_authenticated(
+            vk, recipient_sk._raw(), st_p, st_n, aad_p, aad_n, byref(out)
         )
     )
     return _take_buffer(out)

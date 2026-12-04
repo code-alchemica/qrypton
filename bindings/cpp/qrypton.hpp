@@ -272,6 +272,12 @@ public:
 
     [[nodiscard]] const VerifyingKey &verifying_key() const noexcept { return vk_; }
 
+    [[nodiscard]] SecretArray<kSigSeedLen> export_seed() const {
+        SecretArray<kSigSeedLen> out;
+        detail::check(qrypton_sig_secret_export_seed(handle_, out.raw_mut()));
+        return out;
+    }
+
     [[nodiscard]] Signature sign(
         std::span<const uint8_t> msg, std::span<const uint8_t> ctx, Rng &rng) const {
         Signature sig{};
@@ -390,6 +396,32 @@ inline SecureBytes open_authenticated(
     detail::OwnedBuffer buf;
     detail::check(qrypton_open_authenticated(
         sender_vk.data(), recipient_sk.raw(), envelope.data(), envelope.size(), aad.data(),
+        aad.size(), &buf.raw));
+    return SecureBytes(std::move(buf));
+}
+
+inline std::vector<uint8_t> seal_stream_authenticated(
+    const SigningKey &sender_sk,
+    std::span<const uint8_t, kKemPublicKeyLen> recipient_pk,
+    std::span<const uint8_t> plaintext,
+    std::span<const uint8_t> aad,
+    uint32_t chunk_size,
+    Rng &rng) {
+    detail::OwnedBuffer buf;
+    detail::check(qrypton_seal_stream_authenticated(
+        sender_sk.raw(), recipient_pk.data(), plaintext.data(), plaintext.size(), aad.data(),
+        aad.size(), chunk_size, rng.raw(), &buf.raw));
+    return buf.to_vector();
+}
+
+inline SecureBytes open_stream_authenticated(
+    std::span<const uint8_t, kVerifyingKeyLen> sender_vk,
+    const KemSecretKey &recipient_sk,
+    std::span<const uint8_t> stream,
+    std::span<const uint8_t> aad) {
+    detail::OwnedBuffer buf;
+    detail::check(qrypton_open_stream_authenticated(
+        sender_vk.data(), recipient_sk.raw(), stream.data(), stream.size(), aad.data(),
         aad.size(), &buf.raw));
     return SecureBytes(std::move(buf));
 }

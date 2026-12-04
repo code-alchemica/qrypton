@@ -8,8 +8,12 @@ import {
   SigningKey,
   Status,
   hardenProcess,
+  open,
   openAuthenticated,
+  openStreamAuthenticated,
+  seal,
   sealAuthenticated,
+  sealStreamAuthenticated,
   secureZero,
   verifySignature,
   version,
@@ -44,6 +48,19 @@ const pt = openAuthenticated(aliceSk.verifyingKey, bobSk, env, aad);
 assert.deepEqual(pt, msg);
 secureZero(pt);
 assert.ok(pt.every((b) => b === 0));
+
+const anonWire = seal(bobSk.publicKey, msg, aad, rng);
+assert.deepEqual(open(bobSk, anonWire, aad), msg);
+const stWire = sealStreamAuthenticated(aliceSk, bobSk.publicKey, msg, aad, 1024, rng);
+assert.deepEqual(openStreamAuthenticated(aliceSk.verifyingKey, bobSk, stWire, aad), msg);
+
+// Missing/wrong arguments to native addon must throw TypeError instead of reading stack garbage
+assert.throws(() => verifySignature(), TypeError);
+assert.throws(() => verifySignature(aliceSk.verifyingKey), TypeError);
+assert.throws(
+  () => verifySignature(aliceSk.verifyingKey, msg, aad, badSig),
+  (e) => e.code === Status.VERIFICATION_FAILED
+);
 
 // 3. Key-committing AEAD cross-key rejection.
 using k1 = AeadKey.generate(rng);

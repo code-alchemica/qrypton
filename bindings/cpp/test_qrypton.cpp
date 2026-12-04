@@ -26,6 +26,10 @@ int main() {
     auto pt = qrypton::open_authenticated(alice_sig.verifying_key(), bob_kem, wire, aad);
     assert(pt.to_string() == "C++20 RAII post-quantum authenticated payload");
 
+    auto st_wire = qrypton::seal_stream_authenticated(alice_sig, bob_kem.public_key(), msg, aad, 1024, rng);
+    auto st_pt = qrypton::open_stream_authenticated(alice_sig.verifying_key(), bob_kem, st_wire, aad);
+    assert(st_pt.to_string() == "C++20 RAII post-quantum authenticated payload");
+
     wire[4] ^= 0x01; // version downgrade attempt
     bool threw = false;
     try {

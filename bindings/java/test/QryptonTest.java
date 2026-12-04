@@ -25,6 +25,10 @@ public final class QryptonTest {
             check(Arrays.equals(pt, msg), "envelope roundtrip mismatch");
             Qrypton.secureZero(pt);
 
+            byte[] st = Qrypton.sealStreamAuthenticated(aliceSk, bobSk.publicKey(), msg, aad, 1024, rng);
+            check(Arrays.equals(Qrypton.openStreamAuthenticated(aliceSk.verifyingKey(), bobSk, st, aad), msg),
+                    "auth stream roundtrip mismatch");
+
             env[env.length - 3] ^= 0x01;
             boolean threw = false;
             try {

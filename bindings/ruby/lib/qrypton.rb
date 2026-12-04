@@ -14,15 +14,28 @@ module Qrypton
   SIG_SIGNATURE_LEN      = 4691
   SIG_SECRET_SEED_LEN    = 64
   AEAD_KEY_LEN           = 32
+  FINGERPRINT_LEN        = 32
   SESSION_ID_LEN         = 32
   HANDSHAKE_INIT_LEN     = 3200
   HANDSHAKE_RESPONSE_LEN = 3200
 
   OK                         = 0
   ERR_INVALID_LENGTH         = 1
+  ERR_INVALID_ENCODING       = 2
+  ERR_UNSUPPORTED_VERSION    = 3
+  ERR_UNSUPPORTED_SUITE      = 4
   ERR_AUTHENTICATION_FAILED  = 5
   ERR_VERIFICATION_FAILED    = 6
+  ERR_INVALID_KEY_AGREEMENT  = 7
+  ERR_ENTROPY_FAILURE        = 8
+  ERR_CONTEXT_TOO_LONG       = 9
+  ERR_LIMIT_EXCEEDED         = 10
   ERR_INVALID_STATE          = 11
+  ERR_CRYPTO_FAILURE         = 12
+  ERR_HARDENING_UNAVAILABLE  = 13
+  ERR_IO                     = 14
+  ERR_NULL_POINTER           = 15
+  ERR_INTERNAL               = 99
 
   class Error < StandardError
     attr_reader :code
@@ -68,22 +81,26 @@ module Qrypton
     extern "void qrypton_buffer_free(void *)"
 
     extern "int qrypton_rng_new(void *)"
+    extern "int qrypton_rng_fill(void *, void *, size_t)"
     extern "void qrypton_rng_free(void *)"
 
     extern "int qrypton_kem_keypair_generate(void *, void *, void *)"
     extern "int qrypton_kem_secret_from_seed(void *, void *, void *)"
     extern "int qrypton_kem_secret_export_seed(void *, void *)"
+    extern "int qrypton_kem_public_key_fingerprint(void *, void *)"
     extern "int qrypton_kem_encapsulate(void *, void *, void *, void *)"
     extern "int qrypton_kem_decapsulate(void *, void *, void *)"
     extern "void qrypton_kem_secret_free(void *)"
 
     extern "int qrypton_sig_keypair_generate(void *, void *, void *)"
     extern "int qrypton_sig_secret_from_seed(void *, void *, void *)"
+    extern "int qrypton_sig_secret_export_seed(void *, void *)"
     extern "int qrypton_sig_sign(void *, void *, size_t, void *, size_t, void *, void *)"
     extern "int qrypton_sig_verify(void *, void *, size_t, void *, size_t, void *)"
     extern "void qrypton_sig_secret_free(void *)"
 
     extern "int qrypton_aead_key_generate(void *, void *)"
+    extern "int qrypton_aead_key_from_bytes(void *, void *)"
     extern "int qrypton_aead_encrypt(void *, void *, void *, size_t, void *, size_t, void *)"
     extern "int qrypton_aead_decrypt(void *, void *, size_t, void *, size_t, void *)"
     extern "void qrypton_aead_key_free(void *)"
@@ -92,11 +109,14 @@ module Qrypton
     extern "int qrypton_open(void *, void *, size_t, void *, size_t, void *)"
     extern "int qrypton_seal_authenticated(void *, void *, void *, size_t, void *, size_t, void *, void *)"
     extern "int qrypton_open_authenticated(void *, void *, void *, size_t, void *, size_t, void *)"
+    extern "int qrypton_seal_stream_authenticated(void *, void *, void *, size_t, void *, size_t, unsigned int, void *, void *)"
+    extern "int qrypton_open_stream_authenticated(void *, void *, void *, size_t, void *, size_t, void *)"
 
     extern "int qrypton_session_initiate(void *, void *, size_t, void *, void *, void *)"
     extern "int qrypton_session_respond(void *, void *, void *, size_t, void *, void *, void *)"
     extern "int qrypton_session_pending_finish(void *, void *, void *)"
     extern "void qrypton_session_pending_free(void *)"
+    extern "int qrypton_session_id(void *, void *)"
     extern "int qrypton_session_epoch(void *, void *)"
     extern "int qrypton_session_encrypt(void *, void *, size_t, void *, size_t, void *)"
     extern "int qrypton_session_ratchet_send(void *, void *, size_t, void *, size_t, void *, void *)"
@@ -111,11 +131,14 @@ module Qrypton
     raise Error.new(status, msg)
   end
 
-  def self.ptr_of(str)
-    s = str.to_s.b
-    return [Fiddle::NULL, 0] if s.bytesize.zero?
+  # Returns [pinned_binary_string, Fiddle::Pointer, byte_length] so callers keep
+  # `pinned_binary_string` alive across the entire FFI call (preventing GC UAF).
+  def self.pin_bytes(str)
+    s = str.to_s
+    s = s.b unless s.encoding == Encoding::BINARY
+    return [s, Fiddle::NULL, 0] if s.bytesize.zero?
 
-    [Fiddle::Pointer[s], s.bytesize]
+    [s, Fiddle::Pointer[s], s.bytesize]
   end
 
   def self.take_buffer(buf)
@@ -134,6 +157,13 @@ module Qrypton
 
   def self.harden_process
     check!(Native.qrypton_harden_process)
+  end
+
+  def self.secure_zero(str)
+    s = str.to_s
+    return if s.bytesize.zero?
+
+    Native.qrypton_secure_zero(Fiddle::Pointer[s], s.bytesize)
   end
 
   class Handle
@@ -186,6 +216,15 @@ module Qrypton
         rng.close
       end
     end
+
+    def random_bytes(len)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") if len.negative?
+      return "".b if len.zero?
+
+      buf = "\0".b * len
+      Qrypton.check!(Native.qrypton_rng_fill(raw_ptr, Fiddle::Pointer[buf], len))
+      buf
+    end
   end
 
   class KemSecretKey < Handle
@@ -199,22 +238,64 @@ module Qrypton
     def self.generate(rng)
       out_sk = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
       pk_buf = "\0".b * KEM_PUBLIC_KEY_LEN
-      Qrypton.check!(Native.qrypton_kem_keypair_generate(rng.raw_ptr, out_sk, pk_buf))
+      Qrypton.check!(Native.qrypton_kem_keypair_generate(rng.raw_ptr, out_sk, Fiddle::Pointer[pk_buf]))
       new(out_sk.ptr, pk_buf)
     ensure
       Fiddle.free(out_sk) if out_sk
     end
 
     def self.from_seed(seed)
-      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless seed.bytesize == KEM_SECRET_SEED_LEN
+      seed_pin, seed_ptr, seed_len = Qrypton.pin_bytes(seed)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless seed_len == KEM_SECRET_SEED_LEN
 
       out_sk = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
       pk_buf = "\0".b * KEM_PUBLIC_KEY_LEN
-      Qrypton.check!(Native.qrypton_kem_secret_from_seed(Fiddle::Pointer[seed.b], out_sk, pk_buf))
+      Qrypton.check!(Native.qrypton_kem_secret_from_seed(seed_ptr, out_sk, Fiddle::Pointer[pk_buf]))
       new(out_sk.ptr, pk_buf)
     ensure
+      _ = seed_pin
       Fiddle.free(out_sk) if out_sk
     end
+
+    def export_seed
+      seed_buf = "\0".b * KEM_SECRET_SEED_LEN
+      Qrypton.check!(Native.qrypton_kem_secret_export_seed(raw_ptr, Fiddle::Pointer[seed_buf]))
+      seed_buf
+    end
+
+    def decapsulate(ct)
+      ct_pin, ct_ptr, ct_len = Qrypton.pin_bytes(ct)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless ct_len == KEM_CIPHERTEXT_LEN
+
+      ss_buf = "\0".b * SHARED_SECRET_LEN
+      Qrypton.check!(Native.qrypton_kem_decapsulate(raw_ptr, ct_ptr, Fiddle::Pointer[ss_buf]))
+      ss_buf
+    ensure
+      _ = ct_pin
+    end
+  end
+
+  def self.kem_public_key_fingerprint(pk)
+    pk_pin, pk_ptr, pk_len = pin_bytes(pk)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless pk_len == KEM_PUBLIC_KEY_LEN
+
+    fp = "\0".b * FINGERPRINT_LEN
+    check!(Native.qrypton_kem_public_key_fingerprint(pk_ptr, Fiddle::Pointer[fp]))
+    fp
+  ensure
+    _ = pk_pin
+  end
+
+  def self.kem_encapsulate(recipient_pk, rng)
+    pk_pin, pk_ptr, pk_len = pin_bytes(recipient_pk)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless pk_len == KEM_PUBLIC_KEY_LEN
+
+    ct = "\0".b * KEM_CIPHERTEXT_LEN
+    ss = "\0".b * SHARED_SECRET_LEN
+    check!(Native.qrypton_kem_encapsulate(pk_ptr, rng.raw_ptr, Fiddle::Pointer[ct], Fiddle::Pointer[ss]))
+    [ct, ss]
+  ensure
+    _ = pk_pin
   end
 
   class SigningKey < Handle
@@ -228,50 +309,286 @@ module Qrypton
     def self.generate(rng)
       out_sk = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
       vk_buf = "\0".b * SIG_VERIFYING_KEY_LEN
-      Qrypton.check!(Native.qrypton_sig_keypair_generate(rng.raw_ptr, out_sk, vk_buf))
+      Qrypton.check!(Native.qrypton_sig_keypair_generate(rng.raw_ptr, out_sk, Fiddle::Pointer[vk_buf]))
       new(out_sk.ptr, vk_buf)
     ensure
       Fiddle.free(out_sk) if out_sk
     end
 
+    def self.from_seed(seed)
+      seed_pin, seed_ptr, seed_len = Qrypton.pin_bytes(seed)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless seed_len == SIG_SECRET_SEED_LEN
+
+      out_sk = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
+      vk_buf = "\0".b * SIG_VERIFYING_KEY_LEN
+      Qrypton.check!(Native.qrypton_sig_secret_from_seed(seed_ptr, out_sk, Fiddle::Pointer[vk_buf]))
+      new(out_sk.ptr, vk_buf)
+    ensure
+      _ = seed_pin
+      Fiddle.free(out_sk) if out_sk
+    end
+
+    def export_seed
+      seed_buf = "\0".b * SIG_SECRET_SEED_LEN
+      Qrypton.check!(Native.qrypton_sig_secret_export_seed(raw_ptr, Fiddle::Pointer[seed_buf]))
+      seed_buf
+    end
+
     def sign(msg, ctx, rng)
-      mp, mn = Qrypton.ptr_of(msg)
-      cp, cn = Qrypton.ptr_of(ctx)
+      m_pin, mp, mn = Qrypton.pin_bytes(msg)
+      c_pin, cp, cn = Qrypton.pin_bytes(ctx)
       sig = "\0".b * SIG_SIGNATURE_LEN
-      Qrypton.check!(Native.qrypton_sig_sign(raw_ptr, mp, mn, cp, cn, rng.raw_ptr, sig))
+      Qrypton.check!(Native.qrypton_sig_sign(raw_ptr, mp, mn, cp, cn, rng.raw_ptr, Fiddle::Pointer[sig]))
       sig
+    ensure
+      _ = [m_pin, c_pin]
     end
   end
 
   def self.verify_signature(vk, msg, ctx, sig)
-    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless vk.bytesize == SIG_VERIFYING_KEY_LEN && sig.bytesize == SIG_SIGNATURE_LEN
+    vk_pin, vk_ptr, vk_len = pin_bytes(vk)
+    s_pin, s_ptr, s_len = pin_bytes(sig)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless vk_len == SIG_VERIFYING_KEY_LEN && s_len == SIG_SIGNATURE_LEN
 
-    mp, mn = ptr_of(msg)
-    cp, cn = ptr_of(ctx)
-    check!(Native.qrypton_sig_verify(Fiddle::Pointer[vk.b], mp, mn, cp, cn, Fiddle::Pointer[sig.b]))
+    m_pin, mp, mn = pin_bytes(msg)
+    c_pin, cp, cn = pin_bytes(ctx)
+    check!(Native.qrypton_sig_verify(vk_ptr, mp, mn, cp, cn, s_ptr))
+  ensure
+    _ = [vk_pin, s_pin, m_pin, c_pin]
+  end
+
+  class AeadKey < Handle
+    def initialize(ptr)
+      super(ptr, :qrypton_aead_key_free)
+    end
+
+    def self.generate(rng)
+      out = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
+      Qrypton.check!(Native.qrypton_aead_key_generate(rng.raw_ptr, out))
+      new(out.ptr)
+    ensure
+      Fiddle.free(out) if out
+    end
+
+    def self.from_bytes(raw)
+      k_pin, k_ptr, k_len = Qrypton.pin_bytes(raw)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless k_len == AEAD_KEY_LEN
+
+      out = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
+      Qrypton.check!(Native.qrypton_aead_key_from_bytes(k_ptr, out))
+      new(out.ptr)
+    ensure
+      _ = k_pin
+      Fiddle.free(out) if out
+    end
+
+    def encrypt(plaintext, aad, rng)
+      p_pin, pp, pn = Qrypton.pin_bytes(plaintext)
+      a_pin, ap, an = Qrypton.pin_bytes(aad)
+      buf = Native::QryptonBuffer.malloc
+      Qrypton.check!(Native.qrypton_aead_encrypt(raw_ptr, rng.raw_ptr, pp, pn, ap, an, buf.to_ptr))
+      Qrypton.take_buffer(buf)
+    ensure
+      _ = [p_pin, a_pin]
+      Fiddle.free(buf.to_ptr) if buf
+    end
+
+    def decrypt(ciphertext, aad)
+      c_pin, cp, cn = Qrypton.pin_bytes(ciphertext)
+      a_pin, ap, an = Qrypton.pin_bytes(aad)
+      buf = Native::QryptonBuffer.malloc
+      Qrypton.check!(Native.qrypton_aead_decrypt(raw_ptr, cp, cn, ap, an, buf.to_ptr))
+      Qrypton.take_buffer(buf)
+    ensure
+      _ = [c_pin, a_pin]
+      Fiddle.free(buf.to_ptr) if buf
+    end
+  end
+
+  def self.seal(recipient_pk, plaintext, aad, rng)
+    pk_pin, pk_ptr, pk_len = pin_bytes(recipient_pk)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless pk_len == KEM_PUBLIC_KEY_LEN
+
+    p_pin, pp, pn = pin_bytes(plaintext)
+    a_pin, ap, an = pin_bytes(aad)
+    buf = Native::QryptonBuffer.malloc
+    check!(Native.qrypton_seal(pk_ptr, pp, pn, ap, an, rng.raw_ptr, buf.to_ptr))
+    take_buffer(buf)
+  ensure
+    _ = [pk_pin, p_pin, a_pin]
+    Fiddle.free(buf.to_ptr) if buf
+  end
+
+  def self.open_envelope(recipient_sk, envelope, aad)
+    e_pin, ep, en = pin_bytes(envelope)
+    a_pin, ap, an = pin_bytes(aad)
+    buf = Native::QryptonBuffer.malloc
+    check!(Native.qrypton_open(recipient_sk.raw_ptr, ep, en, ap, an, buf.to_ptr))
+    take_buffer(buf)
+  ensure
+    _ = [e_pin, a_pin]
+    Fiddle.free(buf.to_ptr) if buf
   end
 
   def self.seal_authenticated(sender_sk, recipient_pk, plaintext, aad, rng)
-    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless recipient_pk.bytesize == KEM_PUBLIC_KEY_LEN
+    pk_pin, pk_ptr, pk_len = pin_bytes(recipient_pk)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless pk_len == KEM_PUBLIC_KEY_LEN
 
-    pp, pn = ptr_of(plaintext)
-    ap, an = ptr_of(aad)
+    p_pin, pp, pn = pin_bytes(plaintext)
+    a_pin, ap, an = pin_bytes(aad)
     buf = Native::QryptonBuffer.malloc
-    check!(Native.qrypton_seal_authenticated(sender_sk.raw_ptr, Fiddle::Pointer[recipient_pk.b], pp, pn, ap, an, rng.raw_ptr, buf.to_ptr))
+    check!(Native.qrypton_seal_authenticated(sender_sk.raw_ptr, pk_ptr, pp, pn, ap, an, rng.raw_ptr, buf.to_ptr))
     take_buffer(buf)
   ensure
+    _ = [pk_pin, p_pin, a_pin]
     Fiddle.free(buf.to_ptr) if buf
   end
 
   def self.open_authenticated(sender_vk, recipient_sk, envelope, aad)
-    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless sender_vk.bytesize == SIG_VERIFYING_KEY_LEN
+    vk_pin, vk_ptr, vk_len = pin_bytes(sender_vk)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless vk_len == SIG_VERIFYING_KEY_LEN
 
-    ep, en = ptr_of(envelope)
-    ap, an = ptr_of(aad)
+    e_pin, ep, en = pin_bytes(envelope)
+    a_pin, ap, an = pin_bytes(aad)
     buf = Native::QryptonBuffer.malloc
-    check!(Native.qrypton_open_authenticated(Fiddle::Pointer[sender_vk.b], recipient_sk.raw_ptr, ep, en, ap, an, buf.to_ptr))
+    check!(Native.qrypton_open_authenticated(vk_ptr, recipient_sk.raw_ptr, ep, en, ap, an, buf.to_ptr))
     take_buffer(buf)
   ensure
+    _ = [vk_pin, e_pin, a_pin]
     Fiddle.free(buf.to_ptr) if buf
+  end
+
+  def self.seal_stream_authenticated(sender_sk, recipient_pk, plaintext, aad, chunk_size, rng)
+    pk_pin, pk_ptr, pk_len = pin_bytes(recipient_pk)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless pk_len == KEM_PUBLIC_KEY_LEN
+
+    p_pin, pp, pn = pin_bytes(plaintext)
+    a_pin, ap, an = pin_bytes(aad)
+    buf = Native::QryptonBuffer.malloc
+    check!(Native.qrypton_seal_stream_authenticated(sender_sk.raw_ptr, pk_ptr, pp, pn, ap, an, chunk_size, rng.raw_ptr, buf.to_ptr))
+    take_buffer(buf)
+  ensure
+    _ = [pk_pin, p_pin, a_pin]
+    Fiddle.free(buf.to_ptr) if buf
+  end
+
+  def self.open_stream_authenticated(sender_vk, recipient_sk, stream, aad)
+    vk_pin, vk_ptr, vk_len = pin_bytes(sender_vk)
+    raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless vk_len == SIG_VERIFYING_KEY_LEN
+
+    s_pin, sp, sn = pin_bytes(stream)
+    a_pin, ap, an = pin_bytes(aad)
+    buf = Native::QryptonBuffer.malloc
+    check!(Native.qrypton_open_stream_authenticated(vk_ptr, recipient_sk.raw_ptr, sp, sn, ap, an, buf.to_ptr))
+    take_buffer(buf)
+  ensure
+    _ = [vk_pin, s_pin, a_pin]
+    Fiddle.free(buf.to_ptr) if buf
+  end
+
+  class PendingSession < Handle
+    def initialize(ptr)
+      super(ptr, :qrypton_session_pending_free)
+    end
+
+    def finish(response)
+      r_pin, r_ptr, r_len = Qrypton.pin_bytes(response)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless r_len == HANDSHAKE_RESPONSE_LEN
+
+      pending_slot = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
+      pending_slot[0, Fiddle::SIZEOF_VOIDP] = [raw_ptr.to_i].pack("J")
+      # Invalidate Ruby wrapper handle immediately so close/finalizer cannot double-free.
+      @ptr = Fiddle::NULL
+      ObjectSpace.undefine_finalizer(self)
+
+      out_sess = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
+      Qrypton.check!(Native.qrypton_session_pending_finish(pending_slot, r_ptr, out_sess))
+      Session.new(out_sess.ptr)
+    ensure
+      _ = r_pin
+      Fiddle.free(pending_slot) if pending_slot
+      Fiddle.free(out_sess) if out_sess
+    end
+  end
+
+  class Session < Handle
+    def initialize(ptr)
+      super(ptr, :qrypton_session_free)
+    end
+
+    def self.initiate(responder_pk, context, rng)
+      pk_pin, pk_ptr, pk_len = Qrypton.pin_bytes(responder_pk)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless pk_len == KEM_PUBLIC_KEY_LEN
+
+      c_pin, cp, cn = Qrypton.pin_bytes(context)
+      out_pending = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
+      init_buf = "\0".b * HANDSHAKE_INIT_LEN
+      Qrypton.check!(Native.qrypton_session_initiate(pk_ptr, cp, cn, rng.raw_ptr, out_pending, Fiddle::Pointer[init_buf]))
+      [PendingSession.new(out_pending.ptr), init_buf]
+    ensure
+      _ = [pk_pin, c_pin]
+      Fiddle.free(out_pending) if out_pending
+    end
+
+    def self.respond(responder_sk, init_msg, context, rng)
+      i_pin, i_ptr, i_len = Qrypton.pin_bytes(init_msg)
+      raise Error.new(ERR_INVALID_LENGTH, "qrypton: invalid length") unless i_len == HANDSHAKE_INIT_LEN
+
+      c_pin, cp, cn = Qrypton.pin_bytes(context)
+      out_sess = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP)
+      resp_buf = "\0".b * HANDSHAKE_RESPONSE_LEN
+      Qrypton.check!(Native.qrypton_session_respond(responder_sk.raw_ptr, i_ptr, cp, cn, rng.raw_ptr, out_sess, Fiddle::Pointer[resp_buf]))
+      [new(out_sess.ptr), resp_buf]
+    ensure
+      _ = [i_pin, c_pin]
+      Fiddle.free(out_sess) if out_sess
+    end
+
+    def session_id
+      sid = "\0".b * SESSION_ID_LEN
+      Qrypton.check!(Native.qrypton_session_id(raw_ptr, Fiddle::Pointer[sid]))
+      sid
+    end
+
+    def epoch
+      out = Fiddle::Pointer.malloc(8)
+      Qrypton.check!(Native.qrypton_session_epoch(raw_ptr, out))
+      out[0, 8].unpack1("Q")
+    ensure
+      Fiddle.free(out) if out
+    end
+
+    def encrypt(plaintext, aad = "".b)
+      p_pin, pp, pn = Qrypton.pin_bytes(plaintext)
+      a_pin, ap, an = Qrypton.pin_bytes(aad)
+      buf = Native::QryptonBuffer.malloc
+      Qrypton.check!(Native.qrypton_session_encrypt(raw_ptr, pp, pn, ap, an, buf.to_ptr))
+      Qrypton.take_buffer(buf)
+    ensure
+      _ = [p_pin, a_pin]
+      Fiddle.free(buf.to_ptr) if buf
+    end
+
+    def ratchet_send(plaintext, aad, rng)
+      p_pin, pp, pn = Qrypton.pin_bytes(plaintext)
+      a_pin, ap, an = Qrypton.pin_bytes(aad)
+      buf = Native::QryptonBuffer.malloc
+      Qrypton.check!(Native.qrypton_session_ratchet_send(raw_ptr, pp, pn, ap, an, rng.raw_ptr, buf.to_ptr))
+      Qrypton.take_buffer(buf)
+    ensure
+      _ = [p_pin, a_pin]
+      Fiddle.free(buf.to_ptr) if buf
+    end
+
+    def decrypt(wire, aad = "".b)
+      w_pin, wp, wn = Qrypton.pin_bytes(wire)
+      a_pin, ap, an = Qrypton.pin_bytes(aad)
+      buf = Native::QryptonBuffer.malloc
+      Qrypton.check!(Native.qrypton_session_decrypt(raw_ptr, wp, wn, ap, an, buf.to_ptr))
+      Qrypton.take_buffer(buf)
+    ensure
+      _ = [w_pin, a_pin]
+      Fiddle.free(buf.to_ptr) if buf
+    end
   end
 end

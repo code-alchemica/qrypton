@@ -33,6 +33,22 @@ do {
     )
     must(pt == msg, "envelope roundtrip mismatch")
 
+    let stWire = try Qrypton.sealStreamAuthenticated(
+        sender: aliceSk, recipientPublicKey: bobSk.publicKey, plaintext: msg, aad: aad, chunkSize: 1024, rng: rng
+    )
+    let stPt = try Qrypton.openStreamAuthenticated(
+        senderVerifyingKey: aliceSk.verifyingKey, recipient: bobSk, stream: stWire, aad: aad
+    )
+    must(stPt == msg, "auth stream roundtrip mismatch")
+
+    let (pending, hsInit) = try QryptonSession.initiate(responderPublicKey: bobSk.publicKey, context: ctx, rng: rng)
+    let (bobSess, hsResp) = try QryptonSession.respond(responder: bobSk, initMessage: hsInit, context: ctx, rng: rng)
+    let aliceSess = try pending.finish(response: hsResp)
+    must(try aliceSess.sessionId() == bobSess.sessionId(), "session id mismatch")
+    let rw = try aliceSess.ratchetSend(plaintext: msg, aad: aad, rng: rng)
+    must(try bobSess.decrypt(wire: rw, aad: aad) == msg, "ratchet roundtrip mismatch")
+    must(try bobSess.epoch() == 1, "expected epoch 1")
+
     env[env.count - 1] ^= 0x01
     var rejected = false
     do {

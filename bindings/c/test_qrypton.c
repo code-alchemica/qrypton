@@ -77,6 +77,14 @@ int main(void) {
     assert(qrypton_open_authenticated(sig_vk, kem_sk, env.data, env.len, aad, sizeof(aad) - 1, &pt) == QRYPTON_ERR_VERIFICATION_FAILED);
     qrypton_buffer_free(&env);
 
+    /* 3b. Authenticated Streaming Envelope (Suite 0x0005) */
+    QryptonBuffer st = {0}, st_pt = {0};
+    assert(qrypton_seal_stream_authenticated(sig_sk, kem_pk, msg, sizeof(msg) - 1, aad, sizeof(aad) - 1, 1024, rng, &st) == QRYPTON_OK);
+    assert(qrypton_open_stream_authenticated(sig_vk, kem_sk, st.data, st.len, aad, sizeof(aad) - 1, &st_pt) == QRYPTON_OK);
+    assert(st_pt.len == sizeof(msg) - 1 && memcmp(st_pt.data, msg, st_pt.len) == 0);
+    qrypton_buffer_free(&st_pt);
+    qrypton_buffer_free(&st);
+
     /* 4. PQ Double Ratchet Session */
     QryptonPendingSessionHandle *pending = NULL;
     uint8_t hs_init[QRYPTON_HANDSHAKE_INIT_LEN];

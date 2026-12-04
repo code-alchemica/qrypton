@@ -306,6 +306,52 @@ QryptonStatus qrypton_open_authenticated(
 );
 
 /* -------------------------------------------------------------------------
+ * Streaming Hybrid Envelopes (Suite 0x0003 Anon & Suite 0x0005 Authenticated)
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_seal_stream(
+    const uint8_t recipient_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint32_t chunk_size,
+    QryptonRngHandle *rng,
+    QryptonBuffer *out_stream
+);
+
+QryptonStatus qrypton_open_stream(
+    const QryptonKemSecretKeyHandle *recipient_sk,
+    const uint8_t *stream,
+    size_t stream_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_plaintext
+);
+
+QryptonStatus qrypton_seal_stream_authenticated(
+    const QryptonSigningKeyHandle *sender_sk,
+    const uint8_t recipient_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint32_t chunk_size,
+    QryptonRngHandle *rng,
+    QryptonBuffer *out_stream
+);
+
+QryptonStatus qrypton_open_stream_authenticated(
+    const uint8_t sender_vk[QRYPTON_SIG_VERIFYING_KEY_LEN],
+    const QryptonKemSecretKeyHandle *recipient_sk,
+    const uint8_t *stream,
+    size_t stream_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_plaintext
+);
+
+/* -------------------------------------------------------------------------
  * PQ Double Ratchet Session (Ephemeral-Ephemeral Handshake + PFS + PCS)
  * ------------------------------------------------------------------------- */
 

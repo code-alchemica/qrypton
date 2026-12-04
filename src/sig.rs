@@ -56,24 +56,32 @@ pub const MAX_CONTEXT_LEN: usize = 255;
 /// Fixed FIPS 204 context label for Qrypton hybrid signatures.
 const HYBRID_SIG_CTX: &[u8] = b"QRYPTON-HYBRID-SIG-v1";
 
+/// Compile-time guarantee that underlying signing keys zeroize on drop.
+const _: fn() = || {
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<ed25519_dalek::SigningKey>();
+    assert_zeroize_on_drop::<MlSigningKey<MlDsa87>>();
+    assert_zeroize_on_drop::<ml_dsa::ExpandedSigningKey<MlDsa87>>();
+};
+
 /// Compute domain-separated BUFF-bound digests for Ed25519 and ML-DSA-87.
 fn build_component_digests(
     vk_fingerprint: &[u8; 32],
     context: &[u8],
     message: &[u8],
-) -> ([u8; 64], [u8; 64]) {
-    let ed_digest = kdf::sha3_512_lp(&[
+) -> (Zeroizing<[u8; 64]>, Zeroizing<[u8; 64]>) {
+    let ed_digest = Zeroizing::new(kdf::sha3_512_lp(&[
         b"QRYPTON-HYBRID-SIG-v1/ed25519",
         vk_fingerprint,
         context,
         message,
-    ]);
-    let ml_digest = kdf::sha3_512_lp(&[
+    ]));
+    let ml_digest = Zeroizing::new(kdf::sha3_512_lp(&[
         b"QRYPTON-HYBRID-SIG-v1/mldsa87",
         vk_fingerprint,
         context,
         message,
-    ]);
+    ]));
     (ed_digest, ml_digest)
 }
 
@@ -180,14 +188,16 @@ impl QryptonVerifyingKey {
         // 1. Evaluate Ed25519 strict verification unconditionally.
         let ed_sig = ed25519_dalek::Signature::from_bytes(&signature.ed25519);
         let ed_ok = Choice::from(u8::from(
-            self.ed25519.verify_strict(&ed_digest, &ed_sig).is_ok(),
+            self.ed25519
+                .verify_strict(ed_digest.as_slice(), &ed_sig)
+                .is_ok(),
         ));
 
         // 2. Evaluate ML-DSA-87 decode + verification unconditionally (even if Ed25519 failed).
         let ml_ok = match <&EncodedSignature<MlDsa87>>::try_from(signature.mldsa.as_slice()) {
             Ok(enc) => match MlSignature::<MlDsa87>::decode(enc) {
                 Some(ml_sig) => Choice::from(u8::from(self.mldsa.verify_with_context(
-                    &ml_digest,
+                    ml_digest.as_slice(),
                     HYBRID_SIG_CTX,
                     &ml_sig,
                 ))),
@@ -303,11 +313,11 @@ impl QryptonSigningKey {
         let (ed_digest, ml_digest) =
             build_component_digests(self.verifying_key.fingerprint(), context, message);
 
-        let ed_sig = self.ed25519.sign(&ed_digest);
+        let ed_sig = self.ed25519.sign(ed_digest.as_slice());
         let ml_sig = self
             .mldsa
             .expanded_key()
-            .sign_randomized(&ml_digest, HYBRID_SIG_CTX, rng)
+            .sign_randomized(ml_digest.as_slice(), HYBRID_SIG_CTX, rng)
             .map_err(|_| QryptonError::CryptoFailure)?;
 
         let mut ml_box = Box::new([0u8; ML_DSA_87_SIG_LEN]);
@@ -333,11 +343,11 @@ impl QryptonSigningKey {
         let (ed_digest, ml_digest) =
             build_component_digests(self.verifying_key.fingerprint(), context, message);
 
-        let ed_sig = self.ed25519.sign(&ed_digest);
+        let ed_sig = self.ed25519.sign(ed_digest.as_slice());
         let ml_sig = self
             .mldsa
             .expanded_key()
-            .sign_deterministic(&ml_digest, HYBRID_SIG_CTX)
+            .sign_deterministic(ml_digest.as_slice(), HYBRID_SIG_CTX)
             .map_err(|_| QryptonError::CryptoFailure)?;
 
         let mut ml_box = Box::new([0u8; ML_DSA_87_SIG_LEN]);
@@ -472,6 +482,12 @@ pub mod root {
 
     /// Fixed FIPS 205 context prefix for Qrypton root-of-trust signatures.
     const ROOT_CTX: &[u8] = b"QRYPTON-SLH-DSA-ROOT-v1";
+
+    const _: fn() = || {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SlhSk<Shake256f>>();
+        assert_zeroize_on_drop::<SlhSk<Shake256s>>();
+    };
 
     /// SLH-DSA-SHAKE-256f (fast signing, 49,856-byte signatures) signing key.
     pub type SlhDsa256fSigningKey = RootSigningKey<Shake256f>;
@@ -628,18 +644,18 @@ pub mod root {
             if context.len() > MAX_CONTEXT_LEN {
                 return Err(QryptonError::ContextTooLong);
             }
-            let bound_msg = kdf::sha3_512_lp(&[
+            let bound_msg = Zeroizing::new(kdf::sha3_512_lp(&[
                 b"QRYPTON-SLH-DSA-MSG-v1",
                 self.verifying_key.fingerprint(),
                 context,
                 message,
-            ]);
+            ]));
             let n = P::VkLen::USIZE / 2;
             let mut opt_rand = Zeroizing::new(vec![0u8; n]);
             rng.fill(opt_rand.as_mut_slice())?;
             let inner = self
                 .inner
-                .try_sign_with_context(&bound_msg, ROOT_CTX, Some(opt_rand.as_slice()))
+                .try_sign_with_context(bound_msg.as_slice(), ROOT_CTX, Some(opt_rand.as_slice()))
                 .map_err(|_| QryptonError::CryptoFailure)?;
             Ok(RootSignature { inner })
         }

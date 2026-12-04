@@ -64,14 +64,20 @@ public final class Qrypton {
 
     private static native long nativeKemGenerate(long rng, byte[] outPk);
     private static native long nativeKemFromSeed(byte[] seed, byte[] outPk);
+    private static native byte[] nativeKemExportSeed(long sk);
+    private static native byte[] nativeKemEncapsulate(byte[] pk, long rng, byte[] outCt);
+    private static native byte[] nativeKemDecapsulate(long sk, byte[] ct);
     private static native void nativeKemFree(long h);
 
     private static native long nativeSigGenerate(long rng, byte[] outVk);
+    private static native long nativeSigFromSeed(byte[] seed, byte[] outVk);
+    private static native byte[] nativeSigExportSeed(long sk);
     private static native byte[] nativeSigSign(long sk, byte[] msg, byte[] ctx, long rng);
     private static native void nativeSigVerify(byte[] vk, byte[] msg, byte[] ctx, byte[] sig);
     private static native void nativeSigFree(long h);
 
     private static native long nativeAeadGenerate(long rng);
+    private static native long nativeAeadFromBytes(byte[] raw);
     private static native byte[] nativeAeadEncrypt(long key, byte[] pt, byte[] aad, long rng);
     private static native byte[] nativeAeadDecrypt(long key, byte[] ct, byte[] aad);
     private static native void nativeAeadFree(long h);
@@ -82,6 +88,10 @@ public final class Qrypton {
             long senderSk, byte[] recipientPk, byte[] pt, byte[] aad, long rng);
     private static native byte[] nativeOpenAuthenticated(
             byte[] senderVk, long recipientSk, byte[] env, byte[] aad);
+    private static native byte[] nativeSealStreamAuthenticated(
+            long senderSk, byte[] recipientPk, byte[] pt, byte[] aad, int chunkSize, long rng);
+    private static native byte[] nativeOpenStreamAuthenticated(
+            byte[] senderVk, long recipientSk, byte[] stream, byte[] aad);
 
     private static native long nativeSessionInitiate(
             byte[] responderPk, byte[] ctx, long rng, byte[] outInit);
@@ -89,6 +99,7 @@ public final class Qrypton {
             long responderSk, byte[] init, byte[] ctx, long rng, byte[] outResp);
     private static native long nativeSessionPendingFinish(long pending, byte[] resp);
     private static native void nativeSessionPendingFree(long h);
+    private static native byte[] nativeSessionId(long sess);
     private static native long nativeSessionEpoch(long sess);
     private static native byte[] nativeSessionEncrypt(long sess, byte[] pt, byte[] aad);
     private static native byte[] nativeSessionRatchetSend(
@@ -154,6 +165,14 @@ public final class Qrypton {
             return publicKey.clone();
         }
 
+        public byte[] exportSeed() {
+            return nativeKemExportSeed(raw());
+        }
+
+        public byte[] decapsulate(byte[] ciphertext) {
+            return nativeKemDecapsulate(raw(), ciphertext);
+        }
+
         long raw() {
             return requireOpen(handle);
         }
@@ -187,8 +206,18 @@ public final class Qrypton {
             return new SigningKey(h, vk);
         }
 
+        public static SigningKey fromSeed(byte[] seed) {
+            byte[] vk = new byte[SIG_VERIFYING_KEY_LEN];
+            long h = nativeSigFromSeed(seed, vk);
+            return new SigningKey(h, vk);
+        }
+
         public byte[] verifyingKey() {
             return verifyingKey.clone();
+        }
+
+        public byte[] exportSeed() {
+            return nativeSigExportSeed(raw());
         }
 
         public byte[] sign(byte[] msg, byte[] ctx, Rng rng) {
@@ -228,6 +257,10 @@ public final class Qrypton {
             return new AeadKey(nativeAeadGenerate(rng.raw()));
         }
 
+        public static AeadKey fromBytes(byte[] raw) {
+            return new AeadKey(nativeAeadFromBytes(raw));
+        }
+
         public byte[] encrypt(byte[] plaintext, byte[] aad, Rng rng) {
             return nativeAeadEncrypt(requireOpen(handle), plaintext, aad, rng.raw());
         }
@@ -250,6 +283,22 @@ public final class Qrypton {
         }
     }
 
+    public static final class KemEncapResult {
+        public final byte[] ciphertext;
+        public final byte[] sharedSecret;
+
+        KemEncapResult(byte[] ciphertext, byte[] sharedSecret) {
+            this.ciphertext = ciphertext;
+            this.sharedSecret = sharedSecret;
+        }
+    }
+
+    public static KemEncapResult kemEncapsulate(byte[] recipientPk, Rng rng) {
+        byte[] ct = new byte[KEM_CIPHERTEXT_LEN];
+        byte[] ss = nativeKemEncapsulate(recipientPk, rng.raw(), ct);
+        return new KemEncapResult(ct, ss);
+    }
+
     public static byte[] seal(byte[] recipientPk, byte[] plaintext, byte[] aad, Rng rng) {
         return nativeSeal(recipientPk, plaintext, aad, rng.raw());
     }
@@ -266,6 +315,16 @@ public final class Qrypton {
     public static byte[] openAuthenticated(
             byte[] senderVk, KemSecretKey recipientSk, byte[] envelope, byte[] aad) {
         return nativeOpenAuthenticated(senderVk, recipientSk.raw(), envelope, aad);
+    }
+
+    public static byte[] sealStreamAuthenticated(
+            SigningKey senderSk, byte[] recipientPk, byte[] plaintext, byte[] aad, int chunkSize, Rng rng) {
+        return nativeSealStreamAuthenticated(senderSk.raw(), recipientPk, plaintext, aad, chunkSize, rng.raw());
+    }
+
+    public static byte[] openStreamAuthenticated(
+            byte[] senderVk, KemSecretKey recipientSk, byte[] stream, byte[] aad) {
+        return nativeOpenStreamAuthenticated(senderVk, recipientSk.raw(), stream, aad);
     }
 
     public static final class InitResult {
@@ -330,6 +389,10 @@ public final class Qrypton {
             byte[] resp = new byte[HANDSHAKE_RESPONSE_LEN];
             long s = nativeSessionRespond(responderSk.raw(), init, context, rng.raw(), resp);
             return new RespondResult(new Session(s), resp);
+        }
+
+        public byte[] sessionId() {
+            return nativeSessionId(requireOpen(handle));
         }
 
         public long epoch() {

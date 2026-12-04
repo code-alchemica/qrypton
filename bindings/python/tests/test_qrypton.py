@@ -40,6 +40,15 @@ class QryptonPythonBindingTest(unittest.TestCase):
                 self.assertEqual(
                     qrypton.open_authenticated(alice_sk.verifying_key, bob_sk, env, aad), msg
                 )
+                st_wire = qrypton.seal_stream_authenticated(
+                    alice_sk, bob_sk.public_key, msg, aad, 1024, rng
+                )
+                self.assertEqual(
+                    qrypton.open_stream_authenticated(
+                        alice_sk.verifying_key, bob_sk, st_wire, aad
+                    ),
+                    msg,
+                )
 
                 tampered = bytearray(env)
                 tampered[-10] ^= 0x01

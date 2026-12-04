@@ -15,6 +15,11 @@ export declare const Status: Readonly<{
   CONTEXT_TOO_LONG: 9;
   LIMIT_EXCEEDED: 10;
   INVALID_STATE: 11;
+  CRYPTO_FAILURE: 12;
+  HARDENING_UNAVAILABLE: 13;
+  IO: 14;
+  NULL_POINTER: 15;
+  INTERNAL: 99;
 }>;
 
 export declare function version(): string;
@@ -31,13 +36,23 @@ export declare class KemSecretKey implements Disposable {
   static generate(rng: Rng): KemSecretKey;
   static fromSeed(seed: Uint8Array): KemSecretKey;
   readonly publicKey: Buffer;
+  exportSeed(): Buffer;
+  decapsulate(ciphertext: Uint8Array): Buffer;
   close(): void;
   [Symbol.dispose](): void;
 }
 
+export declare function kemPublicKeyFingerprint(publicKey: Uint8Array): Buffer;
+export declare function kemEncapsulate(
+  recipientPk: Uint8Array,
+  rng: Rng
+): { ciphertext: Buffer; sharedSecret: Buffer };
+
 export declare class SigningKey implements Disposable {
   static generate(rng: Rng): SigningKey;
+  static fromSeed(seed: Uint8Array): SigningKey;
   readonly verifyingKey: Buffer;
+  exportSeed(): Buffer;
   sign(msg: Uint8Array, ctx: Uint8Array, rng: Rng): Buffer;
   close(): void;
   [Symbol.dispose](): void;
@@ -52,6 +67,7 @@ export declare function verifySignature(
 
 export declare class AeadKey implements Disposable {
   static generate(rng: Rng): AeadKey;
+  static fromBytes(keyBytes: Uint8Array): AeadKey;
   encrypt(plaintext: Uint8Array, aad: Uint8Array, rng: Rng): Buffer;
   decrypt(ciphertext: Uint8Array, aad: Uint8Array): Buffer;
   close(): void;
@@ -86,6 +102,22 @@ export declare function openAuthenticated(
   aad: Uint8Array
 ): Buffer;
 
+export declare function sealStreamAuthenticated(
+  senderSk: SigningKey,
+  recipientPk: Uint8Array,
+  plaintext: Uint8Array,
+  aad: Uint8Array,
+  chunkSize: number,
+  rng: Rng
+): Buffer;
+
+export declare function openStreamAuthenticated(
+  senderVk: Uint8Array,
+  recipientSk: KemSecretKey,
+  stream: Uint8Array,
+  aad: Uint8Array
+): Buffer;
+
 export declare class PendingSession implements Disposable {
   finish(response: Uint8Array): Session;
   close(): void;
@@ -104,6 +136,7 @@ export declare class Session implements Disposable {
     context: Uint8Array,
     rng: Rng
   ): { session: Session; response: Buffer };
+  readonly sessionId: Buffer;
   readonly epoch: bigint;
   encrypt(plaintext: Uint8Array, aad?: Uint8Array): Buffer;
   ratchetSend(plaintext: Uint8Array, aad: Uint8Array, rng: Rng): Buffer;

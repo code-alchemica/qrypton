@@ -25,6 +25,41 @@ Qrypton::Rng.open do |rng|
     pt = Qrypton.open_authenticated(alice_sk.verifying_key, bob_sk, env, aad)
     assert_eq(pt, msg)
 
+    st_wire = Qrypton.seal_stream_authenticated(alice_sk, bob_sk.public_key, msg, aad, 1024, rng)
+    assert_eq(Qrypton.open_stream_authenticated(alice_sk.verifying_key, bob_sk, st_wire, aad), msg)
+
+    # Test AEAD + PQ Double Ratchet in Ruby
+    k1 = Qrypton::AeadKey.generate(rng)
+    k2 = Qrypton::AeadKey.generate(rng)
+    begin
+      ct = k1.encrypt(msg, aad, rng)
+      assert_eq(k1.decrypt(ct, aad), msg)
+      aead_err = false
+      begin
+        k2.decrypt(ct, aad)
+      rescue Qrypton::Error => e
+        assert_eq(e.code, Qrypton::ERR_AUTHENTICATION_FAILED)
+        aead_err = true
+      end
+      raise "cross-key AEAD did not fail!" unless aead_err
+    ensure
+      k1.close
+      k2.close
+    end
+
+    pending, hs_init = Qrypton::Session.initiate(bob_sk.public_key, "ruby-sess", rng)
+    bob_sess, hs_resp = Qrypton::Session.respond(bob_sk, hs_init, "ruby-sess", rng)
+    alice_sess = pending.finish(hs_resp)
+    begin
+      assert_eq(alice_sess.session_id, bob_sess.session_id)
+      w = alice_sess.ratchet_send(msg, aad, rng)
+      assert_eq(bob_sess.decrypt(w, aad), msg)
+      assert_eq(bob_sess.epoch, 1)
+    ensure
+      alice_sess.close
+      bob_sess.close
+    end
+
     tampered = env.dup
     tampered.setbyte(env.bytesize - 1, tampered.getbyte(env.bytesize - 1) ^ 0x01)
     raised = false

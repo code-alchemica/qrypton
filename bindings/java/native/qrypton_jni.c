@@ -124,6 +124,77 @@ JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeKemFromSeed(
     return (jlong)(uintptr_t)sk;
 }
 
+JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeKemExportSeed(
+    JNIEnv *env, jclass cls, jlong sk) {
+    (void)cls;
+    uint8_t seed[QRYPTON_KEM_SECRET_SEED_LEN];
+    QryptonStatus st = qrypton_kem_secret_export_seed((const QryptonKemSecretKeyHandle *)(uintptr_t)sk, seed);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(seed, sizeof(seed));
+        throw_qrypton(env, st);
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)QRYPTON_KEM_SECRET_SEED_LEN);
+    if (out != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)QRYPTON_KEM_SECRET_SEED_LEN, (const jbyte *)seed);
+    }
+    qrypton_secure_zero(seed, sizeof(seed));
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeKemEncapsulate(
+    JNIEnv *env, jclass cls, jbyteArray pk, jlong rng, jbyteArray out_ct) {
+    (void)cls;
+    if (pk == NULL || (*env)->GetArrayLength(env, pk) != (jsize)QRYPTON_KEM_PUBLIC_KEY_LEN ||
+        out_ct == NULL || (*env)->GetArrayLength(env, out_ct) != (jsize)QRYPTON_KEM_CIPHERTEXT_LEN) {
+        throw_qrypton(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    JniBytes k = pin_bytes(env, pk);
+    uint8_t ct[QRYPTON_KEM_CIPHERTEXT_LEN];
+    uint8_t ss[QRYPTON_SHARED_SECRET_LEN];
+    QryptonStatus st = qrypton_kem_encapsulate(
+        (const uint8_t *)k.ptr, (QryptonRngHandle *)(uintptr_t)rng, ct, ss);
+    unpin_bytes(env, pk, k);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(ss, sizeof(ss));
+        throw_qrypton(env, st);
+        return NULL;
+    }
+    (*env)->SetByteArrayRegion(env, out_ct, 0, (jsize)QRYPTON_KEM_CIPHERTEXT_LEN, (const jbyte *)ct);
+    jbyteArray out_ss = (*env)->NewByteArray(env, (jsize)QRYPTON_SHARED_SECRET_LEN);
+    if (out_ss != NULL) {
+        (*env)->SetByteArrayRegion(env, out_ss, 0, (jsize)QRYPTON_SHARED_SECRET_LEN, (const jbyte *)ss);
+    }
+    qrypton_secure_zero(ss, sizeof(ss));
+    return out_ss;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeKemDecapsulate(
+    JNIEnv *env, jclass cls, jlong sk, jbyteArray ct) {
+    (void)cls;
+    if (ct == NULL || (*env)->GetArrayLength(env, ct) != (jsize)QRYPTON_KEM_CIPHERTEXT_LEN) {
+        throw_qrypton(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    JniBytes c = pin_bytes(env, ct);
+    uint8_t ss[QRYPTON_SHARED_SECRET_LEN];
+    QryptonStatus st = qrypton_kem_decapsulate(
+        (const QryptonKemSecretKeyHandle *)(uintptr_t)sk, (const uint8_t *)c.ptr, ss);
+    unpin_bytes(env, ct, c);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(ss, sizeof(ss));
+        throw_qrypton(env, st);
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)QRYPTON_SHARED_SECRET_LEN);
+    if (out != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)QRYPTON_SHARED_SECRET_LEN, (const jbyte *)ss);
+    }
+    qrypton_secure_zero(ss, sizeof(ss));
+    return out;
+}
+
 JNIEXPORT void JNICALL Java_io_qrypton_Qrypton_nativeKemFree(JNIEnv *env, jclass cls, jlong h) {
     (void)env; (void)cls;
     qrypton_kem_secret_free((QryptonKemSecretKeyHandle *)(uintptr_t)h);
@@ -145,6 +216,45 @@ JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeSigGenerate(
     }
     (*env)->SetByteArrayRegion(env, out_vk, 0, (jsize)QRYPTON_SIG_VERIFYING_KEY_LEN, (const jbyte *)vk);
     return (jlong)(uintptr_t)sk;
+}
+
+JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeSigFromSeed(
+    JNIEnv *env, jclass cls, jbyteArray seed, jbyteArray out_vk) {
+    (void)cls;
+    if (seed == NULL || (*env)->GetArrayLength(env, seed) != (jsize)QRYPTON_SIG_SECRET_SEED_LEN ||
+        out_vk == NULL || (*env)->GetArrayLength(env, out_vk) != (jsize)QRYPTON_SIG_VERIFYING_KEY_LEN) {
+        throw_qrypton(env, QRYPTON_ERR_INVALID_LENGTH);
+        return 0;
+    }
+    JniBytes s = pin_bytes(env, seed);
+    QryptonSigningKeyHandle *sk = NULL;
+    uint8_t vk[QRYPTON_SIG_VERIFYING_KEY_LEN];
+    QryptonStatus st = qrypton_sig_secret_from_seed((const uint8_t *)s.ptr, &sk, vk);
+    unpin_bytes(env, seed, s);
+    if (st != QRYPTON_OK) {
+        throw_qrypton(env, st);
+        return 0;
+    }
+    (*env)->SetByteArrayRegion(env, out_vk, 0, (jsize)QRYPTON_SIG_VERIFYING_KEY_LEN, (const jbyte *)vk);
+    return (jlong)(uintptr_t)sk;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeSigExportSeed(
+    JNIEnv *env, jclass cls, jlong sk) {
+    (void)cls;
+    uint8_t seed[QRYPTON_SIG_SECRET_SEED_LEN];
+    QryptonStatus st = qrypton_sig_secret_export_seed((const QryptonSigningKeyHandle *)(uintptr_t)sk, seed);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(seed, sizeof(seed));
+        throw_qrypton(env, st);
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)QRYPTON_SIG_SECRET_SEED_LEN);
+    if (out != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)QRYPTON_SIG_SECRET_SEED_LEN, (const jbyte *)seed);
+    }
+    qrypton_secure_zero(seed, sizeof(seed));
+    return out;
 }
 
 JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeSigSign(
@@ -202,6 +312,23 @@ JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeAeadGenerate(JNIEnv *env, 
     (void)cls;
     QryptonAeadKeyHandle *k = NULL;
     QryptonStatus st = qrypton_aead_key_generate((QryptonRngHandle *)(uintptr_t)rng, &k);
+    if (st != QRYPTON_OK) {
+        throw_qrypton(env, st);
+        return 0;
+    }
+    return (jlong)(uintptr_t)k;
+}
+
+JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeAeadFromBytes(JNIEnv *env, jclass cls, jbyteArray raw) {
+    (void)cls;
+    if (raw == NULL || (*env)->GetArrayLength(env, raw) != (jsize)QRYPTON_AEAD_KEY_LEN) {
+        throw_qrypton(env, QRYPTON_ERR_INVALID_LENGTH);
+        return 0;
+    }
+    JniBytes r = pin_bytes(env, raw);
+    QryptonAeadKeyHandle *k = NULL;
+    QryptonStatus st = qrypton_aead_key_from_bytes((const uint8_t *)r.ptr, &k);
+    unpin_bytes(env, raw, r);
     if (st != QRYPTON_OK) {
         throw_qrypton(env, st);
         return 0;
@@ -345,6 +472,56 @@ JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeOpenAuthenticated(
     return take_qbuf(env, &qbuf);
 }
 
+JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeSealStreamAuthenticated(
+    JNIEnv *env, jclass cls, jlong sender_sk, jbyteArray pk, jbyteArray pt, jbyteArray aad, jint chunk_size, jlong rng) {
+    (void)cls;
+    if (pk == NULL || (*env)->GetArrayLength(env, pk) != (jsize)QRYPTON_KEM_PUBLIC_KEY_LEN) {
+        throw_qrypton(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    JniBytes k = pin_bytes(env, pk);
+    JniBytes p = pin_bytes(env, pt);
+    JniBytes a = pin_bytes(env, aad);
+    QryptonBuffer qbuf = {0};
+    QryptonStatus st = qrypton_seal_stream_authenticated(
+        (const QryptonSigningKeyHandle *)(uintptr_t)sender_sk,
+        (const uint8_t *)k.ptr, (const uint8_t *)p.ptr, (size_t)p.len,
+        (const uint8_t *)a.ptr, (size_t)a.len, (uint32_t)chunk_size,
+        (QryptonRngHandle *)(uintptr_t)rng, &qbuf);
+    unpin_bytes(env, pk, k);
+    unpin_bytes(env, pt, p);
+    unpin_bytes(env, aad, a);
+    if (st != QRYPTON_OK) {
+        throw_qrypton(env, st);
+        return NULL;
+    }
+    return take_qbuf(env, &qbuf);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeOpenStreamAuthenticated(
+    JNIEnv *env, jclass cls, jbyteArray vk, jlong sk, jbyteArray stream, jbyteArray aad) {
+    (void)cls;
+    if (vk == NULL || (*env)->GetArrayLength(env, vk) != (jsize)QRYPTON_SIG_VERIFYING_KEY_LEN) {
+        throw_qrypton(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    JniBytes v = pin_bytes(env, vk);
+    JniBytes s = pin_bytes(env, stream);
+    JniBytes a = pin_bytes(env, aad);
+    QryptonBuffer qbuf = {0};
+    QryptonStatus st = qrypton_open_stream_authenticated(
+        (const uint8_t *)v.ptr, (const QryptonKemSecretKeyHandle *)(uintptr_t)sk,
+        (const uint8_t *)s.ptr, (size_t)s.len, (const uint8_t *)a.ptr, (size_t)a.len, &qbuf);
+    unpin_bytes(env, vk, v);
+    unpin_bytes(env, stream, s);
+    unpin_bytes(env, aad, a);
+    if (st != QRYPTON_OK) {
+        throw_qrypton(env, st);
+        return NULL;
+    }
+    return take_qbuf(env, &qbuf);
+}
+
 JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeSessionInitiate(
     JNIEnv *env, jclass cls, jbyteArray pk, jbyteArray ctx, jlong rng, jbyteArray out_init) {
     (void)cls;
@@ -419,6 +596,21 @@ JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeSessionPendingFinish(
 JNIEXPORT void JNICALL Java_io_qrypton_Qrypton_nativeSessionPendingFree(JNIEnv *env, jclass cls, jlong h) {
     (void)env; (void)cls;
     qrypton_session_pending_free((QryptonPendingSessionHandle *)(uintptr_t)h);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_qrypton_Qrypton_nativeSessionId(JNIEnv *env, jclass cls, jlong sess) {
+    (void)cls;
+    uint8_t sid[QRYPTON_SESSION_ID_LEN];
+    QryptonStatus st = qrypton_session_id((const QryptonSessionHandle *)(uintptr_t)sess, sid);
+    if (st != QRYPTON_OK) {
+        throw_qrypton(env, st);
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)QRYPTON_SESSION_ID_LEN);
+    if (out != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)QRYPTON_SESSION_ID_LEN, (const jbyte *)sid);
+    }
+    return out;
 }
 
 JNIEXPORT jlong JNICALL Java_io_qrypton_Qrypton_nativeSessionEpoch(JNIEnv *env, jclass cls, jlong sess) {

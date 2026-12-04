@@ -33,6 +33,15 @@ static void throw_status(napi_env env, QryptonStatus st) {
     napi_throw(env, err);
 }
 
+static int read_args(napi_env env, napi_callback_info info, size_t expected, napi_value *args) {
+    size_t argc = expected;
+    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < expected) {
+        napi_throw_type_error(env, NULL, "insufficient arguments");
+        return 0;
+    }
+    return 1;
+}
+
 static int get_bytes(napi_env env, napi_value val, const uint8_t **out_ptr, size_t *out_len) {
     bool is_buf = false;
     bool is_ta = false;
@@ -52,6 +61,7 @@ static int get_bytes(napi_env env, napi_value val, const uint8_t **out_ptr, size
         void *data = NULL;
         if (napi_get_typedarray_info(env, val, &t, &len, &data, NULL, NULL) != napi_ok ||
             t != napi_uint8_array) {
+            napi_throw_type_error(env, NULL, "expected Buffer or Uint8Array");
             return 0;
         }
         *out_ptr = (const uint8_t *)data;
@@ -121,11 +131,10 @@ static napi_value js_harden_process(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_close_handle(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
     QryptonWrap *w = NULL;
-    if (argc == 1 && napi_get_value_external(env, args[0], (void **)&w) == napi_ok && w != NULL) {
+    if (napi_get_value_external(env, args[0], (void **)&w) == napi_ok && w != NULL) {
         if (w->ptr != NULL && w->free_fn != NULL) {
             w->free_fn(w->ptr);
             w->ptr = NULL;
@@ -135,12 +144,11 @@ static napi_value js_close_handle(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_secure_zero(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
     const uint8_t *p = NULL;
     size_t n = 0;
-    if (argc == 1 && get_bytes(env, args[0], &p, &n)) {
+    if (get_bytes(env, args[0], &p, &n)) {
         qrypton_secure_zero((uint8_t *)p, n);
     }
     return NULL;
@@ -158,9 +166,8 @@ static napi_value js_rng_new(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_kem_generate(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[0]);
     if (!rng) return NULL;
 
@@ -171,9 +178,10 @@ static napi_value js_kem_generate(napi_env env, napi_callback_info info) {
         throw_status(env, st);
         return NULL;
     }
-    napi_value obj, sk_ext, pk_buf;
+    napi_value sk_ext = make_external(env, sk, kem_free_void);
+    if (!sk_ext) return NULL;
+    napi_value obj = NULL, pk_buf = NULL;
     napi_create_object(env, &obj);
-    sk_ext = make_external(env, sk, kem_free_void);
     napi_create_buffer_copy(env, QRYPTON_KEM_PUBLIC_KEY_LEN, pk, NULL, &pk_buf);
     napi_set_named_property(env, obj, "handle", sk_ext);
     napi_set_named_property(env, obj, "publicKey", pk_buf);
@@ -181,9 +189,8 @@ static napi_value js_kem_generate(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_kem_from_seed(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
     const uint8_t *seed = NULL;
     size_t seed_len = 0;
     if (!get_bytes(env, args[0], &seed, &seed_len)) return NULL;
@@ -198,19 +205,115 @@ static napi_value js_kem_from_seed(napi_env env, napi_callback_info info) {
         throw_status(env, st);
         return NULL;
     }
-    napi_value obj, sk_ext, pk_buf;
+    napi_value sk_ext = make_external(env, sk, kem_free_void);
+    if (!sk_ext) return NULL;
+    napi_value obj = NULL, pk_buf = NULL;
     napi_create_object(env, &obj);
-    sk_ext = make_external(env, sk, kem_free_void);
     napi_create_buffer_copy(env, QRYPTON_KEM_PUBLIC_KEY_LEN, pk, NULL, &pk_buf);
     napi_set_named_property(env, obj, "handle", sk_ext);
     napi_set_named_property(env, obj, "publicKey", pk_buf);
     return obj;
 }
 
+static napi_value js_kem_export_seed(napi_env env, napi_callback_info info) {
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
+    QryptonKemSecretKeyHandle *sk = (QryptonKemSecretKeyHandle *)unwrap_ptr(env, args[0]);
+    if (!sk) return NULL;
+
+    uint8_t seed[QRYPTON_KEM_SECRET_SEED_LEN];
+    QryptonStatus st = qrypton_kem_secret_export_seed(sk, seed);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(seed, sizeof(seed));
+        throw_status(env, st);
+        return NULL;
+    }
+    napi_value out = NULL;
+    napi_create_buffer_copy(env, QRYPTON_KEM_SECRET_SEED_LEN, seed, NULL, &out);
+    qrypton_secure_zero(seed, sizeof(seed));
+    return out;
+}
+
+static napi_value js_kem_fingerprint(napi_env env, napi_callback_info info) {
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
+    const uint8_t *pk = NULL;
+    size_t pk_len = 0;
+    if (!get_bytes(env, args[0], &pk, &pk_len)) return NULL;
+    if (pk_len != QRYPTON_KEM_PUBLIC_KEY_LEN) {
+        throw_status(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    uint8_t fp[QRYPTON_FINGERPRINT_LEN];
+    QryptonStatus st = qrypton_kem_public_key_fingerprint(pk, fp);
+    if (st != QRYPTON_OK) {
+        throw_status(env, st);
+        return NULL;
+    }
+    napi_value out = NULL;
+    napi_create_buffer_copy(env, QRYPTON_FINGERPRINT_LEN, fp, NULL, &out);
+    return out;
+}
+
+static napi_value js_kem_encapsulate(napi_env env, napi_callback_info info) {
+    napi_value args[2] = {NULL};
+    if (!read_args(env, info, 2, args)) return NULL;
+    const uint8_t *pk = NULL;
+    size_t pk_len = 0;
+    if (!get_bytes(env, args[0], &pk, &pk_len)) return NULL;
+    if (pk_len != QRYPTON_KEM_PUBLIC_KEY_LEN) {
+        throw_status(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[1]);
+    if (!rng) return NULL;
+
+    uint8_t ct[QRYPTON_KEM_CIPHERTEXT_LEN];
+    uint8_t ss[QRYPTON_SHARED_SECRET_LEN];
+    QryptonStatus st = qrypton_kem_encapsulate(pk, rng, ct, ss);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(ss, sizeof(ss));
+        throw_status(env, st);
+        return NULL;
+    }
+    napi_value obj = NULL, ct_buf = NULL, ss_buf = NULL;
+    napi_create_object(env, &obj);
+    napi_create_buffer_copy(env, QRYPTON_KEM_CIPHERTEXT_LEN, ct, NULL, &ct_buf);
+    napi_create_buffer_copy(env, QRYPTON_SHARED_SECRET_LEN, ss, NULL, &ss_buf);
+    qrypton_secure_zero(ss, sizeof(ss));
+    napi_set_named_property(env, obj, "ciphertext", ct_buf);
+    napi_set_named_property(env, obj, "sharedSecret", ss_buf);
+    return obj;
+}
+
+static napi_value js_kem_decapsulate(napi_env env, napi_callback_info info) {
+    napi_value args[2] = {NULL};
+    if (!read_args(env, info, 2, args)) return NULL;
+    QryptonKemSecretKeyHandle *sk = (QryptonKemSecretKeyHandle *)unwrap_ptr(env, args[0]);
+    if (!sk) return NULL;
+    const uint8_t *ct = NULL;
+    size_t ct_len = 0;
+    if (!get_bytes(env, args[1], &ct, &ct_len)) return NULL;
+    if (ct_len != QRYPTON_KEM_CIPHERTEXT_LEN) {
+        throw_status(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    uint8_t ss[QRYPTON_SHARED_SECRET_LEN];
+    QryptonStatus st = qrypton_kem_decapsulate(sk, ct, ss);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(ss, sizeof(ss));
+        throw_status(env, st);
+        return NULL;
+    }
+    napi_value out = NULL;
+    napi_create_buffer_copy(env, QRYPTON_SHARED_SECRET_LEN, ss, NULL, &out);
+    qrypton_secure_zero(ss, sizeof(ss));
+    return out;
+}
+
 static napi_value js_sig_generate(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[0]);
     if (!rng) return NULL;
 
@@ -221,19 +324,65 @@ static napi_value js_sig_generate(napi_env env, napi_callback_info info) {
         throw_status(env, st);
         return NULL;
     }
-    napi_value obj, sk_ext, vk_buf;
+    napi_value sk_ext = make_external(env, sk, sig_free_void);
+    if (!sk_ext) return NULL;
+    napi_value obj = NULL, vk_buf = NULL;
     napi_create_object(env, &obj);
-    sk_ext = make_external(env, sk, sig_free_void);
     napi_create_buffer_copy(env, QRYPTON_SIG_VERIFYING_KEY_LEN, vk, NULL, &vk_buf);
     napi_set_named_property(env, obj, "handle", sk_ext);
     napi_set_named_property(env, obj, "verifyingKey", vk_buf);
     return obj;
 }
 
+static napi_value js_sig_from_seed(napi_env env, napi_callback_info info) {
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
+    const uint8_t *seed = NULL;
+    size_t seed_len = 0;
+    if (!get_bytes(env, args[0], &seed, &seed_len)) return NULL;
+    if (seed_len != QRYPTON_SIG_SECRET_SEED_LEN) {
+        throw_status(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    QryptonSigningKeyHandle *sk = NULL;
+    uint8_t vk[QRYPTON_SIG_VERIFYING_KEY_LEN];
+    QryptonStatus st = qrypton_sig_secret_from_seed(seed, &sk, vk);
+    if (st != QRYPTON_OK) {
+        throw_status(env, st);
+        return NULL;
+    }
+    napi_value sk_ext = make_external(env, sk, sig_free_void);
+    if (!sk_ext) return NULL;
+    napi_value obj = NULL, vk_buf = NULL;
+    napi_create_object(env, &obj);
+    napi_create_buffer_copy(env, QRYPTON_SIG_VERIFYING_KEY_LEN, vk, NULL, &vk_buf);
+    napi_set_named_property(env, obj, "handle", sk_ext);
+    napi_set_named_property(env, obj, "verifyingKey", vk_buf);
+    return obj;
+}
+
+static napi_value js_sig_export_seed(napi_env env, napi_callback_info info) {
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
+    QryptonSigningKeyHandle *sk = (QryptonSigningKeyHandle *)unwrap_ptr(env, args[0]);
+    if (!sk) return NULL;
+
+    uint8_t seed[QRYPTON_SIG_SECRET_SEED_LEN];
+    QryptonStatus st = qrypton_sig_secret_export_seed(sk, seed);
+    if (st != QRYPTON_OK) {
+        qrypton_secure_zero(seed, sizeof(seed));
+        throw_status(env, st);
+        return NULL;
+    }
+    napi_value out = NULL;
+    napi_create_buffer_copy(env, QRYPTON_SIG_SECRET_SEED_LEN, seed, NULL, &out);
+    qrypton_secure_zero(seed, sizeof(seed));
+    return out;
+}
+
 static napi_value js_sig_sign(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
     QryptonSigningKeyHandle *sk = (QryptonSigningKeyHandle *)unwrap_ptr(env, args[0]);
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[3]);
     if (!sk || !rng) return NULL;
@@ -255,9 +404,8 @@ static napi_value js_sig_sign(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_sig_verify(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
     const uint8_t *vk = NULL, *msg = NULL, *ctx = NULL, *sig = NULL;
     size_t vk_len = 0, msg_len = 0, ctx_len = 0, sig_len = 0;
     if (!get_bytes(env, args[0], &vk, &vk_len) || !get_bytes(env, args[1], &msg, &msg_len) ||
@@ -276,9 +424,8 @@ static napi_value js_sig_verify(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_aead_generate(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[0]);
     if (!rng) return NULL;
     QryptonAeadKeyHandle *k = NULL;
@@ -290,10 +437,28 @@ static napi_value js_aead_generate(napi_env env, napi_callback_info info) {
     return make_external(env, k, aead_free_void);
 }
 
+static napi_value js_aead_from_bytes(napi_env env, napi_callback_info info) {
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
+    const uint8_t *key = NULL;
+    size_t key_len = 0;
+    if (!get_bytes(env, args[0], &key, &key_len)) return NULL;
+    if (key_len != QRYPTON_AEAD_KEY_LEN) {
+        throw_status(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    QryptonAeadKeyHandle *k = NULL;
+    QryptonStatus st = qrypton_aead_key_from_bytes(key, &k);
+    if (st != QRYPTON_OK) {
+        throw_status(env, st);
+        return NULL;
+    }
+    return make_external(env, k, aead_free_void);
+}
+
 static napi_value js_aead_encrypt(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
     QryptonAeadKeyHandle *k = (QryptonAeadKeyHandle *)unwrap_ptr(env, args[0]);
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[3]);
     if (!k || !rng) return NULL;
@@ -312,9 +477,8 @@ static napi_value js_aead_encrypt(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_aead_decrypt(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[3] = {NULL};
+    if (!read_args(env, info, 3, args)) return NULL;
     QryptonAeadKeyHandle *k = (QryptonAeadKeyHandle *)unwrap_ptr(env, args[0]);
     if (!k) return NULL;
     const uint8_t *ct = NULL, *aad = NULL;
@@ -332,9 +496,8 @@ static napi_value js_aead_decrypt(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_seal(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
     const uint8_t *pk = NULL, *pt = NULL, *aad = NULL;
     size_t pk_len = 0, pt_len = 0, aad_len = 0;
     if (!get_bytes(env, args[0], &pk, &pk_len) || !get_bytes(env, args[1], &pt, &pt_len) ||
@@ -357,9 +520,8 @@ static napi_value js_seal(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_open(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[3] = {NULL};
+    if (!read_args(env, info, 3, args)) return NULL;
     QryptonKemSecretKeyHandle *sk = (QryptonKemSecretKeyHandle *)unwrap_ptr(env, args[0]);
     if (!sk) return NULL;
     const uint8_t *wire = NULL, *aad = NULL;
@@ -377,9 +539,8 @@ static napi_value js_open(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_seal_authenticated(napi_env env, napi_callback_info info) {
-    size_t argc = 5;
-    napi_value args[5];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[5] = {NULL};
+    if (!read_args(env, info, 5, args)) return NULL;
     QryptonSigningKeyHandle *sk = (QryptonSigningKeyHandle *)unwrap_ptr(env, args[0]);
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[4]);
     if (!sk || !rng) return NULL;
@@ -403,9 +564,8 @@ static napi_value js_seal_authenticated(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_open_authenticated(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
     QryptonKemSecretKeyHandle *sk = (QryptonKemSecretKeyHandle *)unwrap_ptr(env, args[1]);
     if (!sk) return NULL;
     const uint8_t *vk = NULL, *wire = NULL, *aad = NULL;
@@ -427,10 +587,65 @@ static napi_value js_open_authenticated(napi_env env, napi_callback_info info) {
     return take_qbuf(env, &qbuf);
 }
 
+static napi_value js_seal_stream_authenticated(napi_env env, napi_callback_info info) {
+    napi_value args[6] = {NULL};
+    if (!read_args(env, info, 6, args)) return NULL;
+    QryptonSigningKeyHandle *sk = (QryptonSigningKeyHandle *)unwrap_ptr(env, args[0]);
+    QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[5]);
+    if (!sk || !rng) return NULL;
+    const uint8_t *pk = NULL, *pt = NULL, *aad = NULL;
+    size_t pk_len = 0, pt_len = 0, aad_len = 0;
+    uint32_t chunk_size = 0;
+    if (!get_bytes(env, args[1], &pk, &pk_len) || !get_bytes(env, args[2], &pt, &pt_len) ||
+        !get_bytes(env, args[3], &aad, &aad_len)) {
+        return NULL;
+    }
+    if (napi_get_value_uint32(env, args[4], &chunk_size) != napi_ok) {
+        napi_throw_type_error(env, NULL, "chunkSize must be a uint32");
+        return NULL;
+    }
+    if (pk_len != QRYPTON_KEM_PUBLIC_KEY_LEN) {
+        throw_status(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    QryptonBuffer qbuf = {0};
+    QryptonStatus st =
+        qrypton_seal_stream_authenticated(sk, pk, pt, pt_len, aad, aad_len, chunk_size, rng, &qbuf);
+    if (st != QRYPTON_OK) {
+        throw_status(env, st);
+        return NULL;
+    }
+    return take_qbuf(env, &qbuf);
+}
+
+static napi_value js_open_stream_authenticated(napi_env env, napi_callback_info info) {
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
+    QryptonKemSecretKeyHandle *sk = (QryptonKemSecretKeyHandle *)unwrap_ptr(env, args[1]);
+    if (!sk) return NULL;
+    const uint8_t *vk = NULL, *stream = NULL, *aad = NULL;
+    size_t vk_len = 0, stream_len = 0, aad_len = 0;
+    if (!get_bytes(env, args[0], &vk, &vk_len) || !get_bytes(env, args[2], &stream, &stream_len) ||
+        !get_bytes(env, args[3], &aad, &aad_len)) {
+        return NULL;
+    }
+    if (vk_len != QRYPTON_SIG_VERIFYING_KEY_LEN) {
+        throw_status(env, QRYPTON_ERR_INVALID_LENGTH);
+        return NULL;
+    }
+    QryptonBuffer qbuf = {0};
+    QryptonStatus st =
+        qrypton_open_stream_authenticated(vk, sk, stream, stream_len, aad, aad_len, &qbuf);
+    if (st != QRYPTON_OK) {
+        throw_status(env, st);
+        return NULL;
+    }
+    return take_qbuf(env, &qbuf);
+}
+
 static napi_value js_session_initiate(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[3] = {NULL};
+    if (!read_args(env, info, 3, args)) return NULL;
     const uint8_t *pk = NULL, *ctx = NULL;
     size_t pk_len = 0, ctx_len = 0;
     if (!get_bytes(env, args[0], &pk, &pk_len) || !get_bytes(env, args[1], &ctx, &ctx_len)) {
@@ -450,9 +665,10 @@ static napi_value js_session_initiate(napi_env env, napi_callback_info info) {
         throw_status(env, st);
         return NULL;
     }
-    napi_value obj, ext, init_buf;
+    napi_value ext = make_external(env, pending, pending_free_void);
+    if (!ext) return NULL;
+    napi_value obj = NULL, init_buf = NULL;
     napi_create_object(env, &obj);
-    ext = make_external(env, pending, pending_free_void);
     napi_create_buffer_copy(env, QRYPTON_HANDSHAKE_INIT_LEN, init_msg, NULL, &init_buf);
     napi_set_named_property(env, obj, "pending", ext);
     napi_set_named_property(env, obj, "init", init_buf);
@@ -460,9 +676,8 @@ static napi_value js_session_initiate(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_session_respond(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
     QryptonKemSecretKeyHandle *sk = (QryptonKemSecretKeyHandle *)unwrap_ptr(env, args[0]);
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[3]);
     if (!sk || !rng) return NULL;
@@ -483,9 +698,10 @@ static napi_value js_session_respond(napi_env env, napi_callback_info info) {
         throw_status(env, st);
         return NULL;
     }
-    napi_value obj, ext, resp_buf;
+    napi_value ext = make_external(env, sess, session_free_void);
+    if (!ext) return NULL;
+    napi_value obj = NULL, resp_buf = NULL;
     napi_create_object(env, &obj);
-    ext = make_external(env, sess, session_free_void);
     napi_create_buffer_copy(env, QRYPTON_HANDSHAKE_RESPONSE_LEN, resp, NULL, &resp_buf);
     napi_set_named_property(env, obj, "session", ext);
     napi_set_named_property(env, obj, "response", resp_buf);
@@ -493,9 +709,8 @@ static napi_value js_session_respond(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_session_pending_finish(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[2] = {NULL};
+    if (!read_args(env, info, 2, args)) return NULL;
     QryptonWrap *w = NULL;
     if (napi_get_value_external(env, args[0], (void **)&w) != napi_ok || w == NULL || w->ptr == NULL) {
         throw_status(env, QRYPTON_ERR_INVALID_STATE);
@@ -519,10 +734,25 @@ static napi_value js_session_pending_finish(napi_env env, napi_callback_info inf
     return make_external(env, sess, session_free_void);
 }
 
+static napi_value js_session_id(napi_env env, napi_callback_info info) {
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
+    QryptonSessionHandle *s = (QryptonSessionHandle *)unwrap_ptr(env, args[0]);
+    if (!s) return NULL;
+    uint8_t sid[QRYPTON_SESSION_ID_LEN];
+    QryptonStatus st = qrypton_session_id(s, sid);
+    if (st != QRYPTON_OK) {
+        throw_status(env, st);
+        return NULL;
+    }
+    napi_value out = NULL;
+    napi_create_buffer_copy(env, QRYPTON_SESSION_ID_LEN, sid, NULL, &out);
+    return out;
+}
+
 static napi_value js_session_encrypt(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[3] = {NULL};
+    if (!read_args(env, info, 3, args)) return NULL;
     QryptonSessionHandle *s = (QryptonSessionHandle *)unwrap_ptr(env, args[0]);
     if (!s) return NULL;
     const uint8_t *pt = NULL, *aad = NULL;
@@ -540,9 +770,8 @@ static napi_value js_session_encrypt(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_session_ratchet_send(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[4] = {NULL};
+    if (!read_args(env, info, 4, args)) return NULL;
     QryptonSessionHandle *s = (QryptonSessionHandle *)unwrap_ptr(env, args[0]);
     QryptonRngHandle *rng = (QryptonRngHandle *)unwrap_ptr(env, args[3]);
     if (!s || !rng) return NULL;
@@ -561,9 +790,8 @@ static napi_value js_session_ratchet_send(napi_env env, napi_callback_info info)
 }
 
 static napi_value js_session_decrypt(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[3] = {NULL};
+    if (!read_args(env, info, 3, args)) return NULL;
     QryptonSessionHandle *s = (QryptonSessionHandle *)unwrap_ptr(env, args[0]);
     if (!s) return NULL;
     const uint8_t *wire = NULL, *aad = NULL;
@@ -581,9 +809,8 @@ static napi_value js_session_decrypt(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_session_epoch(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    napi_value args[1] = {NULL};
+    if (!read_args(env, info, 1, args)) return NULL;
     QryptonSessionHandle *s = (QryptonSessionHandle *)unwrap_ptr(env, args[0]);
     if (!s) return NULL;
     uint64_t ep = 0;
@@ -612,19 +839,29 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_FN("rngNew", js_rng_new);
     EXPORT_FN("kemGenerate", js_kem_generate);
     EXPORT_FN("kemFromSeed", js_kem_from_seed);
+    EXPORT_FN("kemExportSeed", js_kem_export_seed);
+    EXPORT_FN("kemFingerprint", js_kem_fingerprint);
+    EXPORT_FN("kemEncapsulate", js_kem_encapsulate);
+    EXPORT_FN("kemDecapsulate", js_kem_decapsulate);
     EXPORT_FN("sigGenerate", js_sig_generate);
+    EXPORT_FN("sigFromSeed", js_sig_from_seed);
+    EXPORT_FN("sigExportSeed", js_sig_export_seed);
     EXPORT_FN("sigSign", js_sig_sign);
     EXPORT_FN("sigVerify", js_sig_verify);
     EXPORT_FN("aeadGenerate", js_aead_generate);
+    EXPORT_FN("aeadFromBytes", js_aead_from_bytes);
     EXPORT_FN("aeadEncrypt", js_aead_encrypt);
     EXPORT_FN("aeadDecrypt", js_aead_decrypt);
     EXPORT_FN("seal", js_seal);
     EXPORT_FN("open", js_open);
     EXPORT_FN("sealAuthenticated", js_seal_authenticated);
     EXPORT_FN("openAuthenticated", js_open_authenticated);
+    EXPORT_FN("sealStreamAuthenticated", js_seal_stream_authenticated);
+    EXPORT_FN("openStreamAuthenticated", js_open_stream_authenticated);
     EXPORT_FN("sessionInitiate", js_session_initiate);
     EXPORT_FN("sessionRespond", js_session_respond);
     EXPORT_FN("sessionPendingFinish", js_session_pending_finish);
+    EXPORT_FN("sessionId", js_session_id);
     EXPORT_FN("sessionEncrypt", js_session_encrypt);
     EXPORT_FN("sessionRatchetSend", js_session_ratchet_send);
     EXPORT_FN("sessionDecrypt", js_session_decrypt);
