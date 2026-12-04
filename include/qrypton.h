@@ -45,17 +45,39 @@ extern "C" {
 /** Hybrid signing secret backup seed: Ed25519 (32 B) || ML-DSA-87 (32 B). */
 #define QRYPTON_SIG_SECRET_SEED_LEN 64u
 
+/** FIPS 205 SLH-DSA-SHAKE-256f verifying key (64 B). */
+#define QRYPTON_SLH_DSA_256F_VK_LEN 64u
+/** FIPS 205 SLH-DSA-SHAKE-256f serialized secret key (128 B). */
+#define QRYPTON_SLH_DSA_256F_SK_LEN 128u
+/** FIPS 205 SLH-DSA-SHAKE-256f signature (49,856 B). */
+#define QRYPTON_SLH_DSA_256F_SIG_LEN 49856u
+
+/** FIPS 205 SLH-DSA-SHAKE-256s verifying key (64 B). */
+#define QRYPTON_SLH_DSA_256S_VK_LEN 64u
+/** FIPS 205 SLH-DSA-SHAKE-256s serialized secret key (128 B). */
+#define QRYPTON_SLH_DSA_256S_SK_LEN 128u
+/** FIPS 205 SLH-DSA-SHAKE-256s signature (29,792 B). */
+#define QRYPTON_SLH_DSA_256S_SIG_LEN 29792u
+
 /** Key-committing AEAD symmetric key (256-bit). */
 #define QRYPTON_AEAD_KEY_LEN 32u
 /** Domain-separated SHA3-256 public key fingerprint. */
 #define QRYPTON_FINGERPRINT_LEN 32u
 /** Transcript-bound session identifier. */
 #define QRYPTON_SESSION_ID_LEN 32u
+/** Default STREAM plaintext chunk size (64 KiB). */
+#define QRYPTON_DEFAULT_CHUNK_SIZE 65536u
+/** Maximum RFC 5869 HKDF-SHA3-512 output length (255 * 64 = 16,320 B). */
+#define QRYPTON_HKDF_MAX_OUTPUT_LEN 16320u
 
 /** PQ Double Ratchet HandshakeInit wire length (1600 + 1600). */
 #define QRYPTON_HANDSHAKE_INIT_LEN 3200u
 /** PQ Double Ratchet HandshakeResponse wire length (1600 + 1600). */
 #define QRYPTON_HANDSHAKE_RESPONSE_LEN 3200u
+/** Mutually authenticated PQ Double Ratchet init wire length (3200 + 4691). */
+#define QRYPTON_AUTH_HANDSHAKE_INIT_LEN 7891u
+/** Mutually authenticated PQ Double Ratchet response wire length (3200 + 4691). */
+#define QRYPTON_AUTH_HANDSHAKE_RESPONSE_LEN 7891u
 
 /* -------------------------------------------------------------------------
  * Status Codes (Opaque, Zero-Leakage)
@@ -88,8 +110,11 @@ typedef int32_t QryptonStatus;
 typedef struct QryptonRngHandle QryptonRngHandle;
 typedef struct QryptonKemSecretKeyHandle QryptonKemSecretKeyHandle;
 typedef struct QryptonSigningKeyHandle QryptonSigningKeyHandle;
+typedef struct QryptonSlhDsa256fKeyHandle QryptonSlhDsa256fKeyHandle;
+typedef struct QryptonSlhDsa256sKeyHandle QryptonSlhDsa256sKeyHandle;
 typedef struct QryptonAeadKeyHandle QryptonAeadKeyHandle;
 typedef struct QryptonPendingSessionHandle QryptonPendingSessionHandle;
+typedef struct QryptonPendingAuthSessionHandle QryptonPendingAuthSessionHandle;
 typedef struct QryptonSessionHandle QryptonSessionHandle;
 
 /**
@@ -203,6 +228,11 @@ QryptonStatus qrypton_sig_verifying_key_export(
     uint8_t out_vk[QRYPTON_SIG_VERIFYING_KEY_LEN]
 );
 
+QryptonStatus qrypton_sig_verifying_key_fingerprint(
+    const uint8_t vk[QRYPTON_SIG_VERIFYING_KEY_LEN],
+    uint8_t out_fp[QRYPTON_FINGERPRINT_LEN]
+);
+
 QryptonStatus qrypton_sig_sign(
     const QryptonSigningKeyHandle *sk,
     const uint8_t *msg,
@@ -223,6 +253,113 @@ QryptonStatus qrypton_sig_verify(
 );
 
 void qrypton_sig_secret_free(QryptonSigningKeyHandle *sk);
+
+/* -------------------------------------------------------------------------
+ * Stateless Hash-Based Root of Trust: FIPS 205 SLH-DSA-SHAKE-256f & 256s
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_slh_dsa_256f_keypair_generate(
+    QryptonRngHandle *rng,
+    QryptonSlhDsa256fKeyHandle **out_sk,
+    uint8_t out_vk[QRYPTON_SLH_DSA_256F_VK_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256f_secret_from_bytes(
+    const uint8_t sk_bytes[QRYPTON_SLH_DSA_256F_SK_LEN],
+    QryptonSlhDsa256fKeyHandle **out_sk,
+    uint8_t out_vk[QRYPTON_SLH_DSA_256F_VK_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256f_secret_export_bytes(
+    const QryptonSlhDsa256fKeyHandle *sk,
+    uint8_t out_sk_bytes[QRYPTON_SLH_DSA_256F_SK_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256f_verifying_key_fingerprint(
+    const uint8_t vk[QRYPTON_SLH_DSA_256F_VK_LEN],
+    uint8_t out_fp[QRYPTON_FINGERPRINT_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256f_sign(
+    const QryptonSlhDsa256fKeyHandle *sk,
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    QryptonRngHandle *rng,
+    QryptonBuffer *out_sig
+);
+
+QryptonStatus qrypton_slh_dsa_256f_verify(
+    const uint8_t vk[QRYPTON_SLH_DSA_256F_VK_LEN],
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    const uint8_t *sig,
+    size_t sig_len
+);
+
+void qrypton_slh_dsa_256f_secret_free(QryptonSlhDsa256fKeyHandle *sk);
+
+QryptonStatus qrypton_slh_dsa_256s_keypair_generate(
+    QryptonRngHandle *rng,
+    QryptonSlhDsa256sKeyHandle **out_sk,
+    uint8_t out_vk[QRYPTON_SLH_DSA_256S_VK_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256s_secret_from_bytes(
+    const uint8_t sk_bytes[QRYPTON_SLH_DSA_256S_SK_LEN],
+    QryptonSlhDsa256sKeyHandle **out_sk,
+    uint8_t out_vk[QRYPTON_SLH_DSA_256S_VK_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256s_secret_export_bytes(
+    const QryptonSlhDsa256sKeyHandle *sk,
+    uint8_t out_sk_bytes[QRYPTON_SLH_DSA_256S_SK_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256s_verifying_key_fingerprint(
+    const uint8_t vk[QRYPTON_SLH_DSA_256S_VK_LEN],
+    uint8_t out_fp[QRYPTON_FINGERPRINT_LEN]
+);
+
+QryptonStatus qrypton_slh_dsa_256s_sign(
+    const QryptonSlhDsa256sKeyHandle *sk,
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    QryptonRngHandle *rng,
+    QryptonBuffer *out_sig
+);
+
+QryptonStatus qrypton_slh_dsa_256s_verify(
+    const uint8_t vk[QRYPTON_SLH_DSA_256S_VK_LEN],
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    const uint8_t *sig,
+    size_t sig_len
+);
+
+void qrypton_slh_dsa_256s_secret_free(QryptonSlhDsa256sKeyHandle *sk);
+
+/* -------------------------------------------------------------------------
+ * Zeroizing Key Derivation: RFC 5869 HKDF-SHA3-512
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_hkdf_sha3_512(
+    const uint8_t *salt,
+    size_t salt_len,
+    const uint8_t *ikm,
+    size_t ikm_len,
+    const uint8_t *info,
+    size_t info_len,
+    uint8_t *out_key,
+    size_t out_key_len
+);
 
 /* -------------------------------------------------------------------------
  * Key-Committing AEAD: XChaCha20-Poly1305 + 256-bit SHA3-256 CMT-4
@@ -260,6 +397,28 @@ QryptonStatus qrypton_aead_decrypt(
 );
 
 void qrypton_aead_key_free(QryptonAeadKeyHandle *key);
+
+/** Encrypt an arbitrarily large file in O(chunk_size) RAM using symmetric STREAM AEAD. */
+QryptonStatus qrypton_aead_encrypt_file(
+    const QryptonAeadKeyHandle *key,
+    const char *input_path,
+    const char *output_path,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint32_t chunk_size,
+    QryptonRngHandle *rng,
+    uint64_t *out_bytes_processed
+);
+
+/** Decrypt a symmetric STREAM AEAD file in O(chunk_size) RAM; removes partial output on error. */
+QryptonStatus qrypton_aead_decrypt_file(
+    const QryptonAeadKeyHandle *key,
+    const char *input_path,
+    const char *output_path,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint64_t *out_bytes_processed
+);
 
 /* -------------------------------------------------------------------------
  * High-Level Qrypton Envelopes (Suite 0x0001 Anon & Suite 0x0002 Signcrypted)
@@ -352,6 +511,52 @@ QryptonStatus qrypton_open_stream_authenticated(
 );
 
 /* -------------------------------------------------------------------------
+ * Constant-RAM File Streaming (Suite 0x0003 Anon & Suite 0x0005 Authenticated)
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_seal_file(
+    const uint8_t recipient_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const char *input_path,
+    const char *output_path,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint32_t chunk_size,
+    QryptonRngHandle *rng,
+    uint64_t *out_bytes_processed
+);
+
+QryptonStatus qrypton_open_file(
+    const QryptonKemSecretKeyHandle *recipient_sk,
+    const char *input_path,
+    const char *output_path,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint64_t *out_bytes_processed
+);
+
+QryptonStatus qrypton_seal_file_authenticated(
+    const QryptonSigningKeyHandle *sender_sk,
+    const uint8_t recipient_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const char *input_path,
+    const char *output_path,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint32_t chunk_size,
+    QryptonRngHandle *rng,
+    uint64_t *out_bytes_processed
+);
+
+QryptonStatus qrypton_open_file_authenticated(
+    const uint8_t sender_vk[QRYPTON_SIG_VERIFYING_KEY_LEN],
+    const QryptonKemSecretKeyHandle *recipient_sk,
+    const char *input_path,
+    const char *output_path,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint64_t *out_bytes_processed
+);
+
+/* -------------------------------------------------------------------------
  * PQ Double Ratchet Session (Ephemeral-Ephemeral Handshake + PFS + PCS)
  * ------------------------------------------------------------------------- */
 
@@ -385,6 +590,43 @@ QryptonStatus qrypton_session_pending_finish(
 );
 
 void qrypton_session_pending_free(QryptonPendingSessionHandle *pending);
+
+/* Mutually Authenticated Handshake (Ed25519 + ML-DSA-87 both peers) */
+
+QryptonStatus qrypton_session_initiate_authenticated(
+    const QryptonSigningKeyHandle *initiator_sig_sk,
+    const uint8_t responder_vk[QRYPTON_SIG_VERIFYING_KEY_LEN],
+    const uint8_t responder_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const uint8_t *context,
+    size_t context_len,
+    QryptonRngHandle *rng,
+    QryptonPendingAuthSessionHandle **out_pending,
+    uint8_t out_init[QRYPTON_AUTH_HANDSHAKE_INIT_LEN]
+);
+
+QryptonStatus qrypton_session_respond_authenticated(
+    const QryptonSigningKeyHandle *responder_sig_sk,
+    const QryptonKemSecretKeyHandle *responder_sk,
+    const uint8_t initiator_vk[QRYPTON_SIG_VERIFYING_KEY_LEN],
+    const uint8_t init[QRYPTON_AUTH_HANDSHAKE_INIT_LEN],
+    const uint8_t *context,
+    size_t context_len,
+    QryptonRngHandle *rng,
+    QryptonSessionHandle **out_session,
+    uint8_t out_response[QRYPTON_AUTH_HANDSHAKE_RESPONSE_LEN]
+);
+
+/**
+ * Consume `*pending_ptr` (setting it to NULL immediately to enforce single-use),
+ * verify the responder's Ed25519 + ML-DSA-87 transcript signature, and establish the session.
+ */
+QryptonStatus qrypton_session_pending_auth_finish(
+    QryptonPendingAuthSessionHandle **pending_ptr,
+    const uint8_t response[QRYPTON_AUTH_HANDSHAKE_RESPONSE_LEN],
+    QryptonSessionHandle **out_session
+);
+
+void qrypton_session_pending_auth_free(QryptonPendingAuthSessionHandle *pending);
 
 QryptonStatus qrypton_session_id(
     const QryptonSessionHandle *session,

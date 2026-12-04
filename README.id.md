@@ -105,7 +105,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 ## 4. Kompatibilitas Multi-Bahasa (10 Bahasa Pemrograman)
 
-Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)):
+Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi 72-simbol ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)) dengan **paritas fitur penuh di semua 10 bahasa**: Hybrid KEM (`X25519 + ML-KEM-1024`), Hybrid Signatures (`Ed25519 + ML-DSA-87`), FIPS 205 Root-of-Trust (`SLH-DSA-SHAKE-256f` & `256s`), `HKDF-SHA3-512` zeroizing, CMT-4 Key-Committing AEAD, Amplop (`0x0001` & `0x0002`), **File Streaming RAM konstan** (AEAD simetris, `0x0003` anonim, `0x0005` Sign-then-Encrypt), serta sesi PQ Double Ratchet ephemeral maupun **mutually authenticated** (`0x0004`):
 
 | Bahasa | Mekanisme FFI | Lokasi Binding | Proteksi Memori & Resource |
 | :--- | :--- | :--- | :--- |

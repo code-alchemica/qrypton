@@ -150,9 +150,9 @@ qrypton/
 ├── README.md                   # English documentation (primary)
 ├── README.id.md                # Bahasa Indonesia documentation
 ├── include/
-│   └── qrypton.h               # Hardened C11 ABI header (opaque handles + zeroizing buffers)
+│   └── qrypton.h               # Hardened 72-symbol C11 ABI header (opaque handles + zeroizing buffers)
 ├── crates/
-│   └── qrypton-ffi/            # Isolated C ABI crate (`cdylib` + `staticlib`, panic firewall)
+│   └── qrypton-ffi/            # Isolated C ABI crate (`cdylib` + `staticlib`, hardening + slh-dsa, panic firewall)
 ├── bindings/                   # Idiomatic zero-external-dep bindings for 9 foreign languages
 │   ├── c/                      # C11 smoke & security tests
 │   ├── cpp/                    # Header-only C++20 RAII wrapper (`qrypton.hpp`)
@@ -204,7 +204,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 ## 5. Multi-Language Compatibility (10 Languages)
 
-All language bindings share the single audited Rust core through the isolated C11 ABI ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)). Secret keys never enter foreign garbage-collected heaps as raw bytes, panics never unwind across FFI (`catch_unwind`), and the `"QRYP"` binary wire format is **100% interoperable** across every language:
+All language bindings share the single audited Rust core through the isolated 72-symbol C11 ABI ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)) with **full feature parity across all 10 languages**: Hybrid KEM (`X25519 + ML-KEM-1024`), Hybrid Signatures (`Ed25519 + ML-DSA-87`), FIPS 205 Root-of-Trust (`SLH-DSA-SHAKE-256f` & `256s`), zeroizing RFC 5869 `HKDF-SHA3-512`, CMT-4 Key-Committing AEAD, Envelopes (`0x0001` & `0x0002`), in-memory & constant-RAM **File Streaming** (symmetric AEAD, `0x0003` anonymous, `0x0005` Sign-then-Encrypt), and both ephemeral and **mutually authenticated** PQ Double Ratchet sessions (`0x0004`). Secret keys never enter foreign garbage-collected heaps as raw bytes, panics never unwind across FFI (`catch_unwind`), and the `"QRYP"` binary wire format is **100% interoperable** across every language:
 
 | Language | FFI Mechanism | Binding Location | Memory & Resource Hardening |
 | :--- | :--- | :--- | :--- |

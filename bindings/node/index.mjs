@@ -73,6 +73,9 @@ export class Rng extends OpaqueHandle {
   constructor() {
     super(addon.rngNew(), "QryptonRng");
   }
+  randomBytes(length) {
+    return addon.rngFill(this._raw(), length);
+  }
 }
 
 export class KemSecretKey extends OpaqueHandle {
@@ -133,8 +136,82 @@ export class SigningKey extends OpaqueHandle {
   }
 }
 
+export function sigVerifyingKeyFingerprint(verifyingKey) {
+  return addon.sigFingerprint(verifyingKey);
+}
+
 export function verifySignature(verifyingKey, msg, ctx, signature) {
   addon.sigVerify(verifyingKey, msg, ctx, signature);
+}
+
+export class SlhDsa256fKey extends OpaqueHandle {
+  #verifyingKey;
+  constructor(handle, verifyingKey) {
+    super(handle, "QryptonSlhDsa256fKey");
+    this.#verifyingKey = verifyingKey;
+  }
+  static generate(rng) {
+    const { handle, verifyingKey } = addon.slh256fGenerate(rng._raw());
+    return new SlhDsa256fKey(handle, verifyingKey);
+  }
+  static fromBytes(skBytes) {
+    const { handle, verifyingKey } = addon.slh256fFromBytes(skBytes);
+    return new SlhDsa256fKey(handle, verifyingKey);
+  }
+  get verifyingKey() {
+    return this.#verifyingKey;
+  }
+  exportBytes() {
+    return addon.slh256fExportBytes(this._raw());
+  }
+  sign(msg, ctx, rng) {
+    return addon.slh256fSign(this._raw(), msg, ctx, rng._raw());
+  }
+}
+
+export function slhDsa256fVerifyingKeyFingerprint(verifyingKey) {
+  return addon.slh256fFingerprint(verifyingKey);
+}
+
+export function slhDsa256fVerify(verifyingKey, msg, ctx, signature) {
+  addon.slh256fVerify(verifyingKey, msg, ctx, signature);
+}
+
+export class SlhDsa256sKey extends OpaqueHandle {
+  #verifyingKey;
+  constructor(handle, verifyingKey) {
+    super(handle, "QryptonSlhDsa256sKey");
+    this.#verifyingKey = verifyingKey;
+  }
+  static generate(rng) {
+    const { handle, verifyingKey } = addon.slh256sGenerate(rng._raw());
+    return new SlhDsa256sKey(handle, verifyingKey);
+  }
+  static fromBytes(skBytes) {
+    const { handle, verifyingKey } = addon.slh256sFromBytes(skBytes);
+    return new SlhDsa256sKey(handle, verifyingKey);
+  }
+  get verifyingKey() {
+    return this.#verifyingKey;
+  }
+  exportBytes() {
+    return addon.slh256sExportBytes(this._raw());
+  }
+  sign(msg, ctx, rng) {
+    return addon.slh256sSign(this._raw(), msg, ctx, rng._raw());
+  }
+}
+
+export function slhDsa256sVerifyingKeyFingerprint(verifyingKey) {
+  return addon.slh256sFingerprint(verifyingKey);
+}
+
+export function slhDsa256sVerify(verifyingKey, msg, ctx, signature) {
+  addon.slh256sVerify(verifyingKey, msg, ctx, signature);
+}
+
+export function hkdfSha3512(salt, ikm, info, length) {
+  return addon.hkdfSha3512(salt, ikm, info, length);
 }
 
 export class AeadKey extends OpaqueHandle {
@@ -149,6 +226,12 @@ export class AeadKey extends OpaqueHandle {
   }
   decrypt(ciphertext, aad) {
     return addon.aeadDecrypt(this._raw(), ciphertext, aad);
+  }
+  encryptFile(inputPath, outputPath, aad, chunkSize, rng) {
+    return addon.aeadEncryptFile(this._raw(), inputPath, outputPath, aad, chunkSize, rng._raw());
+  }
+  decryptFile(inputPath, outputPath, aad) {
+    return addon.aeadDecryptFile(this._raw(), inputPath, outputPath, aad);
   }
 }
 
@@ -168,6 +251,14 @@ export function openAuthenticated(senderVk, recipientSk, envelope, aad) {
   return addon.openAuthenticated(senderVk, recipientSk._raw(), envelope, aad);
 }
 
+export function sealStream(recipientPk, plaintext, aad, chunkSize, rng) {
+  return addon.sealStream(recipientPk, plaintext, aad, chunkSize, rng._raw());
+}
+
+export function openStream(recipientSk, stream, aad) {
+  return addon.openStream(recipientSk._raw(), stream, aad);
+}
+
 export function sealStreamAuthenticated(senderSk, recipientPk, plaintext, aad, chunkSize, rng) {
   return addon.sealStreamAuthenticated(
     senderSk._raw(),
@@ -183,6 +274,30 @@ export function openStreamAuthenticated(senderVk, recipientSk, stream, aad) {
   return addon.openStreamAuthenticated(senderVk, recipientSk._raw(), stream, aad);
 }
 
+export function sealFile(recipientPk, inputPath, outputPath, aad, chunkSize, rng) {
+  return addon.sealFile(recipientPk, inputPath, outputPath, aad, chunkSize, rng._raw());
+}
+
+export function openFile(recipientSk, inputPath, outputPath, aad) {
+  return addon.openFile(recipientSk._raw(), inputPath, outputPath, aad);
+}
+
+export function sealFileAuthenticated(senderSk, recipientPk, inputPath, outputPath, aad, chunkSize, rng) {
+  return addon.sealFileAuthenticated(
+    senderSk._raw(),
+    recipientPk,
+    inputPath,
+    outputPath,
+    aad,
+    chunkSize,
+    rng._raw()
+  );
+}
+
+export function openFileAuthenticated(senderVk, recipientSk, inputPath, outputPath, aad) {
+  return addon.openFileAuthenticated(senderVk, recipientSk._raw(), inputPath, outputPath, aad);
+}
+
 export class PendingSession extends OpaqueHandle {
   constructor(handle) {
     super(handle, "QryptonPendingSession");
@@ -190,6 +305,18 @@ export class PendingSession extends OpaqueHandle {
   finish(response) {
     const raw = this._raw();
     const sessHandle = addon.sessionPendingFinish(raw, response);
+    this.close();
+    return new Session(sessHandle);
+  }
+}
+
+export class PendingAuthenticatedSession extends OpaqueHandle {
+  constructor(handle) {
+    super(handle, "QryptonPendingAuthenticatedSession");
+  }
+  finish(response) {
+    const raw = this._raw();
+    const sessHandle = addon.sessionPendingAuthFinish(raw, response);
     this.close();
     return new Session(sessHandle);
   }
@@ -205,6 +332,27 @@ export class Session extends OpaqueHandle {
   }
   static respond(responderSk, init, context, rng) {
     const { session, response } = addon.sessionRespond(responderSk._raw(), init, context, rng._raw());
+    return { session: new Session(session), response };
+  }
+  static initiateAuthenticated(initiatorSigSk, responderVk, responderPk, context, rng) {
+    const { pending, init } = addon.sessionInitiateAuthenticated(
+      initiatorSigSk._raw(),
+      responderVk,
+      responderPk,
+      context,
+      rng._raw()
+    );
+    return { pending: new PendingAuthenticatedSession(pending), init };
+  }
+  static respondAuthenticated(responderSigSk, responderSk, initiatorVk, init, context, rng) {
+    const { session, response } = addon.sessionRespondAuthenticated(
+      responderSigSk._raw(),
+      responderSk._raw(),
+      initiatorVk,
+      init,
+      context,
+      rng._raw()
+    );
     return { session: new Session(session), response };
   }
   get sessionId() {

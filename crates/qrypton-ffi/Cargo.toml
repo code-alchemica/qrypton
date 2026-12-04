@@ -13,7 +13,7 @@ name = "qrypton_ffi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-qrypton = { path = "../..", features = ["hardening"] }
+qrypton = { path = "../..", features = ["hardening", "slh-dsa"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [lints.rust]

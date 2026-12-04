@@ -79,6 +79,22 @@ public enum Qrypton {
         return (ct, ss)
     }
 
+    public static func sigVerifyingKeyFingerprint(_ verifyingKey: Data) throws -> Data {
+        guard verifyingKey.count == Int(QRYPTON_SIG_VERIFYING_KEY_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var fp = Data(count: Int(QRYPTON_FINGERPRINT_LEN))
+        try verifyingKey.withUnsafeBytes { vk in
+            try fp.withUnsafeMutableBytes { out in
+                try check(qrypton_sig_verifying_key_fingerprint(
+                    vk.bindMemory(to: UInt8.self).baseAddress,
+                    out.bindMemory(to: UInt8.self).baseAddress
+                ))
+            }
+        }
+        return fp
+    }
+
     public static func verifySignature(
         verifyingKey: Data, message: Data, context: Data, signature: Data
     ) throws {
@@ -100,6 +116,102 @@ public enum Qrypton {
                 }
             }
         }
+    }
+
+    public static func slhDsa256fVerifyingKeyFingerprint(_ verifyingKey: Data) throws -> Data {
+        guard verifyingKey.count == Int(QRYPTON_SLH_DSA_256F_VK_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var fp = Data(count: Int(QRYPTON_FINGERPRINT_LEN))
+        try verifyingKey.withUnsafeBytes { vk in
+            try fp.withUnsafeMutableBytes { out in
+                try check(qrypton_slh_dsa_256f_verifying_key_fingerprint(
+                    vk.bindMemory(to: UInt8.self).baseAddress,
+                    out.bindMemory(to: UInt8.self).baseAddress
+                ))
+            }
+        }
+        return fp
+    }
+
+    public static func slhDsa256fVerify(
+        verifyingKey: Data, message: Data, context: Data, signature: Data
+    ) throws {
+        guard verifyingKey.count == Int(QRYPTON_SLH_DSA_256F_VK_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        try verifyingKey.withUnsafeBytes { vk in
+            try message.withUnsafeBytes { msg in
+                try context.withUnsafeBytes { ctx in
+                    try signature.withUnsafeBytes { sig in
+                        try check(qrypton_slh_dsa_256f_verify(
+                            vk.bindMemory(to: UInt8.self).baseAddress,
+                            msg.bindMemory(to: UInt8.self).baseAddress, message.count,
+                            ctx.bindMemory(to: UInt8.self).baseAddress, context.count,
+                            sig.bindMemory(to: UInt8.self).baseAddress, signature.count
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    public static func slhDsa256sVerifyingKeyFingerprint(_ verifyingKey: Data) throws -> Data {
+        guard verifyingKey.count == Int(QRYPTON_SLH_DSA_256S_VK_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var fp = Data(count: Int(QRYPTON_FINGERPRINT_LEN))
+        try verifyingKey.withUnsafeBytes { vk in
+            try fp.withUnsafeMutableBytes { out in
+                try check(qrypton_slh_dsa_256s_verifying_key_fingerprint(
+                    vk.bindMemory(to: UInt8.self).baseAddress,
+                    out.bindMemory(to: UInt8.self).baseAddress
+                ))
+            }
+        }
+        return fp
+    }
+
+    public static func slhDsa256sVerify(
+        verifyingKey: Data, message: Data, context: Data, signature: Data
+    ) throws {
+        guard verifyingKey.count == Int(QRYPTON_SLH_DSA_256S_VK_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        try verifyingKey.withUnsafeBytes { vk in
+            try message.withUnsafeBytes { msg in
+                try context.withUnsafeBytes { ctx in
+                    try signature.withUnsafeBytes { sig in
+                        try check(qrypton_slh_dsa_256s_verify(
+                            vk.bindMemory(to: UInt8.self).baseAddress,
+                            msg.bindMemory(to: UInt8.self).baseAddress, message.count,
+                            ctx.bindMemory(to: UInt8.self).baseAddress, context.count,
+                            sig.bindMemory(to: UInt8.self).baseAddress, signature.count
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    public static func hkdfSha3512(salt: Data, ikm: Data, info: Data, length: Int) throws -> Data {
+        guard length >= 0 else { throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH) }
+        var out = Data(count: length)
+        try salt.withUnsafeBytes { s in
+            try ikm.withUnsafeBytes { i in
+                try info.withUnsafeBytes { inf in
+                    try out.withUnsafeMutableBytes { dst in
+                        try check(qrypton_hkdf_sha3_512(
+                            s.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                            i.bindMemory(to: UInt8.self).baseAddress, ikm.count,
+                            inf.bindMemory(to: UInt8.self).baseAddress, info.count,
+                            dst.bindMemory(to: UInt8.self).baseAddress, length
+                        ))
+                    }
+                }
+            }
+        }
+        return out
     }
 
     public static func seal(
@@ -189,6 +301,47 @@ public enum Qrypton {
         return takeBuffer(&out)
     }
 
+    public static func sealStream(
+        recipientPublicKey: Data, plaintext: Data, aad: Data, chunkSize: UInt32, rng: QryptonRng
+    ) throws -> Data {
+        guard recipientPublicKey.count == Int(QRYPTON_KEM_PUBLIC_KEY_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var out = QryptonBuffer()
+        try recipientPublicKey.withUnsafeBytes { pk in
+            try plaintext.withUnsafeBytes { pt in
+                try aad.withUnsafeBytes { ad in
+                    try check(qrypton_seal_stream(
+                        pk.bindMemory(to: UInt8.self).baseAddress,
+                        pt.bindMemory(to: UInt8.self).baseAddress, plaintext.count,
+                        ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                        chunkSize,
+                        try rng.raw(),
+                        &out
+                    ))
+                }
+            }
+        }
+        return takeBuffer(&out)
+    }
+
+    public static func openStream(
+        recipient: QryptonKemSecretKey, stream: Data, aad: Data
+    ) throws -> Data {
+        var out = QryptonBuffer()
+        try stream.withUnsafeBytes { st in
+            try aad.withUnsafeBytes { ad in
+                try check(qrypton_open_stream(
+                    try recipient.raw(),
+                    st.bindMemory(to: UInt8.self).baseAddress, stream.count,
+                    ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                    &out
+                ))
+            }
+        }
+        return takeBuffer(&out)
+    }
+
     public static func sealStreamAuthenticated(
         sender: QryptonSigningKey, recipientPublicKey: Data, plaintext: Data, aad: Data, chunkSize: UInt32, rng: QryptonRng
     ) throws -> Data {
@@ -235,6 +388,97 @@ public enum Qrypton {
             }
         }
         return takeBuffer(&out)
+    }
+
+    public static func sealFile(
+        recipientPublicKey: Data, inputPath: String, outputPath: String, aad: Data, chunkSize: UInt32, rng: QryptonRng
+    ) throws -> UInt64 {
+        guard recipientPublicKey.count == Int(QRYPTON_KEM_PUBLIC_KEY_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var processed: UInt64 = 0
+        try recipientPublicKey.withUnsafeBytes { pk in
+            try aad.withUnsafeBytes { ad in
+                try inputPath.withCString { inPtr in
+                    try outputPath.withCString { outPtr in
+                        try check(qrypton_seal_file(
+                            pk.bindMemory(to: UInt8.self).baseAddress,
+                            inPtr, outPtr,
+                            ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                            chunkSize, try rng.raw(), &processed
+                        ))
+                    }
+                }
+            }
+        }
+        return processed
+    }
+
+    public static func openFile(
+        recipient: QryptonKemSecretKey, inputPath: String, outputPath: String, aad: Data
+    ) throws -> UInt64 {
+        var processed: UInt64 = 0
+        try aad.withUnsafeBytes { ad in
+            try inputPath.withCString { inPtr in
+                try outputPath.withCString { outPtr in
+                    try check(qrypton_open_file(
+                        try recipient.raw(), inPtr, outPtr,
+                        ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                        &processed
+                    ))
+                }
+            }
+        }
+        return processed
+    }
+
+    public static func sealFileAuthenticated(
+        sender: QryptonSigningKey, recipientPublicKey: Data, inputPath: String, outputPath: String, aad: Data, chunkSize: UInt32, rng: QryptonRng
+    ) throws -> UInt64 {
+        guard recipientPublicKey.count == Int(QRYPTON_KEM_PUBLIC_KEY_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var processed: UInt64 = 0
+        try recipientPublicKey.withUnsafeBytes { pk in
+            try aad.withUnsafeBytes { ad in
+                try inputPath.withCString { inPtr in
+                    try outputPath.withCString { outPtr in
+                        try check(qrypton_seal_file_authenticated(
+                            try sender.raw(),
+                            pk.bindMemory(to: UInt8.self).baseAddress,
+                            inPtr, outPtr,
+                            ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                            chunkSize, try rng.raw(), &processed
+                        ))
+                    }
+                }
+            }
+        }
+        return processed
+    }
+
+    public static func openFileAuthenticated(
+        senderVerifyingKey: Data, recipient: QryptonKemSecretKey, inputPath: String, outputPath: String, aad: Data
+    ) throws -> UInt64 {
+        guard senderVerifyingKey.count == Int(QRYPTON_SIG_VERIFYING_KEY_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var processed: UInt64 = 0
+        try senderVerifyingKey.withUnsafeBytes { vk in
+            try aad.withUnsafeBytes { ad in
+                try inputPath.withCString { inPtr in
+                    try outputPath.withCString { outPtr in
+                        try check(qrypton_open_file_authenticated(
+                            vk.bindMemory(to: UInt8.self).baseAddress,
+                            try recipient.raw(), inPtr, outPtr,
+                            ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                            &processed
+                        ))
+                    }
+                }
+            }
+        }
+        return processed
     }
 }
 
@@ -435,6 +679,162 @@ public final class QryptonSigningKey: CustomStringConvertible {
     public var description: String { "QryptonSigningKey([REDACTED])" }
 }
 
+public final class QryptonSlhDsa256fKey: CustomStringConvertible {
+    private var handle: OpaquePointer?
+    public let verifyingKey: Data
+
+    private init(handle: OpaquePointer, verifyingKey: Data) {
+        self.handle = handle
+        self.verifyingKey = verifyingKey
+    }
+
+    public static func generate(rng: QryptonRng) throws -> QryptonSlhDsa256fKey {
+        var h: OpaquePointer?
+        var vk = Data(count: Int(QRYPTON_SLH_DSA_256F_VK_LEN))
+        try vk.withUnsafeMutableBytes { ptr in
+            try check(qrypton_slh_dsa_256f_keypair_generate(
+                try rng.raw(), &h, ptr.bindMemory(to: UInt8.self).baseAddress
+            ))
+        }
+        guard let valid = h else { throw QryptonError(code: QRYPTON_ERR_INTERNAL) }
+        return QryptonSlhDsa256fKey(handle: valid, verifyingKey: vk)
+    }
+
+    public static func fromBytes(_ rawBytes: Data) throws -> QryptonSlhDsa256fKey {
+        guard rawBytes.count == Int(QRYPTON_SLH_DSA_256F_SK_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var h: OpaquePointer?
+        var vk = Data(count: Int(QRYPTON_SLH_DSA_256F_VK_LEN))
+        try rawBytes.withUnsafeBytes { r in
+            try vk.withUnsafeMutableBytes { ptr in
+                try check(qrypton_slh_dsa_256f_secret_from_bytes(
+                    r.bindMemory(to: UInt8.self).baseAddress, &h, ptr.bindMemory(to: UInt8.self).baseAddress
+                ))
+            }
+        }
+        guard let valid = h else { throw QryptonError(code: QRYPTON_ERR_INTERNAL) }
+        return QryptonSlhDsa256fKey(handle: valid, verifyingKey: vk)
+    }
+
+    public func exportBytes() throws -> Data {
+        var rawOut = Data(count: Int(QRYPTON_SLH_DSA_256F_SK_LEN))
+        try rawOut.withUnsafeMutableBytes { ptr in
+            try check(qrypton_slh_dsa_256f_secret_export_bytes(try raw(), ptr.bindMemory(to: UInt8.self).baseAddress))
+        }
+        return rawOut
+    }
+
+    public func sign(message: Data, context: Data, rng: QryptonRng) throws -> Data {
+        var out = QryptonBuffer()
+        try message.withUnsafeBytes { msg in
+            try context.withUnsafeBytes { ctx in
+                try check(qrypton_slh_dsa_256f_sign(
+                    try raw(),
+                    msg.bindMemory(to: UInt8.self).baseAddress, message.count,
+                    ctx.bindMemory(to: UInt8.self).baseAddress, context.count,
+                    try rng.raw(), &out
+                ))
+            }
+        }
+        return takeBuffer(&out)
+    }
+
+    deinit { close() }
+
+    public func close() {
+        if let h = handle {
+            handle = nil
+            qrypton_slh_dsa_256f_secret_free(h)
+        }
+    }
+
+    func raw() throws -> OpaquePointer {
+        guard let h = handle else { throw QryptonError(code: QRYPTON_ERR_INVALID_STATE) }
+        return h
+    }
+
+    public var description: String { "QryptonSlhDsa256fKey([REDACTED])" }
+}
+
+public final class QryptonSlhDsa256sKey: CustomStringConvertible {
+    private var handle: OpaquePointer?
+    public let verifyingKey: Data
+
+    private init(handle: OpaquePointer, verifyingKey: Data) {
+        self.handle = handle
+        self.verifyingKey = verifyingKey
+    }
+
+    public static func generate(rng: QryptonRng) throws -> QryptonSlhDsa256sKey {
+        var h: OpaquePointer?
+        var vk = Data(count: Int(QRYPTON_SLH_DSA_256S_VK_LEN))
+        try vk.withUnsafeMutableBytes { ptr in
+            try check(qrypton_slh_dsa_256s_keypair_generate(
+                try rng.raw(), &h, ptr.bindMemory(to: UInt8.self).baseAddress
+            ))
+        }
+        guard let valid = h else { throw QryptonError(code: QRYPTON_ERR_INTERNAL) }
+        return QryptonSlhDsa256sKey(handle: valid, verifyingKey: vk)
+    }
+
+    public static func fromBytes(_ rawBytes: Data) throws -> QryptonSlhDsa256sKey {
+        guard rawBytes.count == Int(QRYPTON_SLH_DSA_256S_SK_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var h: OpaquePointer?
+        var vk = Data(count: Int(QRYPTON_SLH_DSA_256S_VK_LEN))
+        try rawBytes.withUnsafeBytes { r in
+            try vk.withUnsafeMutableBytes { ptr in
+                try check(qrypton_slh_dsa_256s_secret_from_bytes(
+                    r.bindMemory(to: UInt8.self).baseAddress, &h, ptr.bindMemory(to: UInt8.self).baseAddress
+                ))
+            }
+        }
+        guard let valid = h else { throw QryptonError(code: QRYPTON_ERR_INTERNAL) }
+        return QryptonSlhDsa256sKey(handle: valid, verifyingKey: vk)
+    }
+
+    public func exportBytes() throws -> Data {
+        var rawOut = Data(count: Int(QRYPTON_SLH_DSA_256S_SK_LEN))
+        try rawOut.withUnsafeMutableBytes { ptr in
+            try check(qrypton_slh_dsa_256s_secret_export_bytes(try raw(), ptr.bindMemory(to: UInt8.self).baseAddress))
+        }
+        return rawOut
+    }
+
+    public func sign(message: Data, context: Data, rng: QryptonRng) throws -> Data {
+        var out = QryptonBuffer()
+        try message.withUnsafeBytes { msg in
+            try context.withUnsafeBytes { ctx in
+                try check(qrypton_slh_dsa_256s_sign(
+                    try raw(),
+                    msg.bindMemory(to: UInt8.self).baseAddress, message.count,
+                    ctx.bindMemory(to: UInt8.self).baseAddress, context.count,
+                    try rng.raw(), &out
+                ))
+            }
+        }
+        return takeBuffer(&out)
+    }
+
+    deinit { close() }
+
+    public func close() {
+        if let h = handle {
+            handle = nil
+            qrypton_slh_dsa_256s_secret_free(h)
+        }
+    }
+
+    func raw() throws -> OpaquePointer {
+        guard let h = handle else { throw QryptonError(code: QRYPTON_ERR_INVALID_STATE) }
+        return h
+    }
+
+    public var description: String { "QryptonSlhDsa256sKey([REDACTED])" }
+}
+
 public final class QryptonAeadKey: CustomStringConvertible {
     private var handle: OpaquePointer?
 
@@ -489,6 +889,38 @@ public final class QryptonAeadKey: CustomStringConvertible {
             }
         }
         return takeBuffer(&out)
+    }
+
+    public func encryptFile(inputPath: String, outputPath: String, aad: Data, chunkSize: UInt32, rng: QryptonRng) throws -> UInt64 {
+        var processed: UInt64 = 0
+        try aad.withUnsafeBytes { ad in
+            try inputPath.withCString { inPtr in
+                try outputPath.withCString { outPtr in
+                    try check(qrypton_aead_encrypt_file(
+                        try raw(), inPtr, outPtr,
+                        ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                        chunkSize, try rng.raw(), &processed
+                    ))
+                }
+            }
+        }
+        return processed
+    }
+
+    public func decryptFile(inputPath: String, outputPath: String, aad: Data) throws -> UInt64 {
+        var processed: UInt64 = 0
+        try aad.withUnsafeBytes { ad in
+            try inputPath.withCString { inPtr in
+                try outputPath.withCString { outPtr in
+                    try check(qrypton_aead_decrypt_file(
+                        try raw(), inPtr, outPtr,
+                        ad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                        &processed
+                    ))
+                }
+            }
+        }
+        return processed
     }
 
     deinit { close() }
@@ -547,6 +979,45 @@ public final class QryptonPendingSession {
     }
 }
 
+public final class QryptonPendingAuthenticatedSession {
+    private var handle: OpaquePointer?
+
+    init(handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    public func finish(response: Data) throws -> QryptonSession {
+        guard response.count == Int(QRYPTON_AUTH_HANDSHAKE_RESPONSE_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        guard let raw = handle else { throw QryptonError(code: QRYPTON_ERR_INVALID_STATE) }
+        handle = nil
+        var pendingPtr: OpaquePointer? = raw
+        defer {
+            if let leftover = pendingPtr {
+                qrypton_session_pending_auth_free(leftover)
+            }
+        }
+        var sessPtr: OpaquePointer?
+        try response.withUnsafeBytes { resp in
+            try check(qrypton_session_pending_auth_finish(
+                &pendingPtr, resp.bindMemory(to: UInt8.self).baseAddress, &sessPtr
+            ))
+        }
+        guard let valid = sessPtr else { throw QryptonError(code: QRYPTON_ERR_INTERNAL) }
+        return QryptonSession(handle: valid)
+    }
+
+    deinit { close() }
+
+    public func close() {
+        if let h = handle {
+            handle = nil
+            qrypton_session_pending_auth_free(h)
+        }
+    }
+}
+
 public final class QryptonSession: CustomStringConvertible {
     private var handle: OpaquePointer?
 
@@ -594,6 +1065,76 @@ public final class QryptonSession: CustomStringConvertible {
                         &sessPtr,
                         out.bindMemory(to: UInt8.self).baseAddress
                     ))
+                }
+            }
+        }
+        guard let valid = sessPtr else { throw QryptonError(code: QRYPTON_ERR_INTERNAL) }
+        return (QryptonSession(handle: valid), respMsg)
+    }
+
+    public static func initiateAuthenticated(
+        initiatorSigningKey: QryptonSigningKey,
+        responderVerifyingKey: Data,
+        responderPublicKey: Data,
+        context: Data,
+        rng: QryptonRng
+    ) throws -> (pending: QryptonPendingAuthenticatedSession, initMessage: Data) {
+        guard responderVerifyingKey.count == Int(QRYPTON_SIG_VERIFYING_KEY_LEN),
+              responderPublicKey.count == Int(QRYPTON_KEM_PUBLIC_KEY_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var pendingPtr: OpaquePointer?
+        var initMsg = Data(count: Int(QRYPTON_AUTH_HANDSHAKE_INIT_LEN))
+        try responderVerifyingKey.withUnsafeBytes { rvk in
+            try responderPublicKey.withUnsafeBytes { rpk in
+                try context.withUnsafeBytes { ctx in
+                    try initMsg.withUnsafeMutableBytes { out in
+                        try check(qrypton_session_initiate_authenticated(
+                            try initiatorSigningKey.raw(),
+                            rvk.bindMemory(to: UInt8.self).baseAddress,
+                            rpk.bindMemory(to: UInt8.self).baseAddress,
+                            ctx.bindMemory(to: UInt8.self).baseAddress, context.count,
+                            try rng.raw(),
+                            &pendingPtr,
+                            out.bindMemory(to: UInt8.self).baseAddress
+                        ))
+                    }
+                }
+            }
+        }
+        guard let valid = pendingPtr else { throw QryptonError(code: QRYPTON_ERR_INTERNAL) }
+        return (QryptonPendingAuthenticatedSession(handle: valid), initMsg)
+    }
+
+    public static func respondAuthenticated(
+        responderSigningKey: QryptonSigningKey,
+        responder: QryptonKemSecretKey,
+        initiatorVerifyingKey: Data,
+        initMessage: Data,
+        context: Data,
+        rng: QryptonRng
+    ) throws -> (session: QryptonSession, responseMessage: Data) {
+        guard initiatorVerifyingKey.count == Int(QRYPTON_SIG_VERIFYING_KEY_LEN),
+              initMessage.count == Int(QRYPTON_AUTH_HANDSHAKE_INIT_LEN) else {
+            throw QryptonError(code: QRYPTON_ERR_INVALID_LENGTH)
+        }
+        var sessPtr: OpaquePointer?
+        var respMsg = Data(count: Int(QRYPTON_AUTH_HANDSHAKE_RESPONSE_LEN))
+        try initiatorVerifyingKey.withUnsafeBytes { ivk in
+            try initMessage.withUnsafeBytes { initPtr in
+                try context.withUnsafeBytes { ctx in
+                    try respMsg.withUnsafeMutableBytes { out in
+                        try check(qrypton_session_respond_authenticated(
+                            try responderSigningKey.raw(),
+                            try responder.raw(),
+                            ivk.bindMemory(to: UInt8.self).baseAddress,
+                            initPtr.bindMemory(to: UInt8.self).baseAddress,
+                            ctx.bindMemory(to: UInt8.self).baseAddress, context.count,
+                            try rng.raw(),
+                            &sessPtr,
+                            out.bindMemory(to: UInt8.self).baseAddress
+                        ))
+                    }
                 }
             }
         }

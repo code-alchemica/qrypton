@@ -6,14 +6,20 @@
 //! keeps secret material inside Rust-owned opaque handles with [`zeroize::ZeroizeOnDrop`],
 //! and wipes returned plaintext buffers deterministically on [`qrypton_buffer_free`].
 
-use core::ffi::c_char;
+use core::ffi::{CStr, c_char};
 use core::mem::ManuallyDrop;
 use core::ptr;
 use qrypton::aead;
+use qrypton::kdf;
 use qrypton::kem::{self, KEM_CIPHERTEXT_LEN, PUBLIC_KEY_LEN, SECRET_SEED_LEN};
 use qrypton::ratchet::{
-    HANDSHAKE_INIT_LEN, HANDSHAKE_RESPONSE_LEN, HandshakeInit, HandshakeResponse, PendingSession,
-    QryptonSession,
+    AUTH_HANDSHAKE_INIT_LEN, AUTH_HANDSHAKE_RESPONSE_LEN, AuthenticatedHandshakeInit,
+    AuthenticatedHandshakeResponse, HANDSHAKE_INIT_LEN, HANDSHAKE_RESPONSE_LEN, HandshakeInit,
+    HandshakeResponse, PendingAuthenticatedSession, PendingSession, QryptonSession,
+};
+use qrypton::sig::root::{
+    SlhDsa256fSignature, SlhDsa256fSigningKey, SlhDsa256fVerifyingKey, SlhDsa256sSignature,
+    SlhDsa256sSigningKey, SlhDsa256sVerifyingKey,
 };
 use qrypton::sig::{self, SIGNATURE_LEN, SIGNING_SEED_LEN, VERIFYING_KEY_LEN};
 use qrypton::types::{KEY_LEN, QryptonAeadKey, QryptonCiphertext, QryptonNonce};
@@ -23,9 +29,16 @@ use qrypton::{
     open, open_authenticated, open_stream, open_stream_authenticated, seal, seal_authenticated,
     seal_stream, seal_stream_authenticated,
 };
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Cursor, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use zeroize::{Zeroize, Zeroizing};
+
+const SLH_DSA_256F_VK_LEN: usize = 64;
+const SLH_DSA_256F_SK_LEN: usize = 128;
+const SLH_DSA_256S_VK_LEN: usize = 64;
+const SLH_DSA_256S_SK_LEN: usize = 128;
 
 /// C ABI status code (`0` = success).
 pub type QryptonStatus = i32;
@@ -71,10 +84,16 @@ pub struct QryptonRngHandle(QryptonRng);
 pub struct QryptonKemSecretKeyHandle(QryptonSecretKey);
 /// Opaque handle to a Rust-owned [`QryptonSigningKey`].
 pub struct QryptonSigningKeyHandle(QryptonSigningKey);
+/// Opaque handle to a Rust-owned FIPS 205 [`SlhDsa256fSigningKey`].
+pub struct QryptonSlhDsa256fKeyHandle(SlhDsa256fSigningKey);
+/// Opaque handle to a Rust-owned FIPS 205 [`SlhDsa256sSigningKey`].
+pub struct QryptonSlhDsa256sKeyHandle(SlhDsa256sSigningKey);
 /// Opaque handle to a Rust-owned [`QryptonAeadKey`].
 pub struct QryptonAeadKeyHandle(QryptonAeadKey);
 /// Opaque handle to a Rust-owned [`PendingSession`].
 pub struct QryptonPendingSessionHandle(PendingSession);
+/// Opaque handle to a Rust-owned [`PendingAuthenticatedSession`].
+pub struct QryptonPendingAuthSessionHandle(PendingAuthenticatedSession);
 /// Opaque handle to a Rust-owned [`QryptonSession`].
 pub struct QryptonSessionHandle(QryptonSession);
 
@@ -220,6 +239,70 @@ unsafe fn write_out_handle<T>(dst: *mut *mut T, val: T) -> Result<(), QryptonSta
     let slot = unsafe { mut_from_raw(dst)? };
     *slot = Box::into_raw(Box::new(val));
     Ok(())
+}
+
+unsafe fn cstr_to_path(ptr: *const c_char) -> Result<PathBuf, QryptonStatus> {
+    if ptr.is_null() {
+        return Err(QRYPTON_ERR_NULL_POINTER);
+    }
+    // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated C string.
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| QRYPTON_ERR_INVALID_ENCODING)?;
+    if s.is_empty() {
+        return Err(QRYPTON_ERR_INVALID_LENGTH);
+    }
+    Ok(PathBuf::from(s))
+}
+
+/// Run a streaming file operation in O(chunk_size) RAM, rejecting in-place overwrite
+/// and removing any partial output file if authentication, verification, or I/O fails.
+unsafe fn run_file_stream<F>(
+    input_path: *const c_char,
+    output_path: *const c_char,
+    out_bytes_processed: *mut u64,
+    op: F,
+) -> Result<(), QryptonStatus>
+where
+    F: FnOnce(&mut BufReader<File>, &mut BufWriter<File>) -> qrypton::Result<u64>,
+{
+    let in_path = unsafe { cstr_to_path(input_path)? };
+    let out_path = unsafe { cstr_to_path(output_path)? };
+    if in_path == out_path {
+        return Err(QRYPTON_ERR_INVALID_STATE);
+    }
+    if let (Ok(ci), Ok(co)) = (std::fs::canonicalize(&in_path), std::fs::canonicalize(&out_path))
+        && ci == co
+    {
+        return Err(QRYPTON_ERR_INVALID_STATE);
+    }
+
+    let in_file = File::open(&in_path).map_err(|_| QRYPTON_ERR_IO)?;
+    let out_file = File::create(&out_path).map_err(|_| QRYPTON_ERR_IO)?;
+
+    let result = {
+        let mut reader = BufReader::new(in_file);
+        let mut writer = BufWriter::new(out_file);
+        match op(&mut reader, &mut writer) {
+            Ok(bytes) => writer.flush().map(|()| bytes).map_err(|_| QRYPTON_ERR_IO),
+            Err(err) => Err(map_err(err)),
+        }
+    };
+
+    match result {
+        Ok(bytes) => {
+            if !out_bytes_processed.is_null() {
+                let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+                *slot = bytes;
+            }
+            Ok(())
+        }
+        Err(code) => {
+            // Ensure no partial or unauthenticated bytes linger on disk.
+            let _ = std::fs::remove_file(&out_path);
+            Err(code)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +697,25 @@ pub unsafe extern "C" fn qrypton_sig_verifying_key_export(
     })
 }
 
+/// Compute the 32-byte domain-separated SHA3-256 fingerprint of a canonical hybrid verifying key.
+///
+/// # Safety
+/// `vk` (2624 readable bytes) and `out_fp` (32 writable bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_sig_verifying_key_fingerprint(
+    vk: *const u8,
+    out_fp: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_fp.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let vk_slice = unsafe { slice_from_raw(vk, VERIFYING_KEY_LEN)? };
+        let parsed = QryptonVerifyingKey::from_bytes(vk_slice).map_err(map_err)?;
+        unsafe { write_fixed::<32>(out_fp, parsed.fingerprint()) }
+    })
+}
+
 /// Produce a hybrid Ed25519 + ML-DSA-87 (hedged) signature (4691 bytes).
 ///
 /// # Safety
@@ -686,6 +788,358 @@ pub unsafe extern "C" fn qrypton_sig_secret_free(sk: *mut QryptonSigningKeyHandl
             drop(unsafe { Box::from_raw(sk) });
         }
     }));
+}
+
+// ---------------------------------------------------------------------------
+// Stateless Hash-Based Root of Trust: FIPS 205 SLH-DSA-SHAKE-256f & 256s
+// ---------------------------------------------------------------------------
+
+/// Generate a fresh FIPS 205 `SLH-DSA-SHAKE-256f` signing keypair.
+///
+/// # Safety
+/// `rng`, `out_sk`, and `out_vk` (64 writable bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256f_keypair_generate(
+    rng: *mut QryptonRngHandle,
+    out_sk: *mut *mut QryptonSlhDsa256fKeyHandle,
+    out_vk: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sk.is_null() || out_vk.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let rng_h = unsafe { mut_from_raw(rng)? };
+        let sk = SlhDsa256fSigningKey::generate(&mut rng_h.0).map_err(map_err)?;
+        let vk_bytes = sk.verifying_key().to_bytes();
+        if vk_bytes.len() != SLH_DSA_256F_VK_LEN {
+            return Err(QRYPTON_ERR_CRYPTO_FAILURE);
+        }
+        let vk_dst = unsafe { mut_slice_from_raw(out_vk, SLH_DSA_256F_VK_LEN)? };
+        vk_dst.copy_from_slice(&vk_bytes);
+        unsafe { write_out_handle(out_sk, QryptonSlhDsa256fKeyHandle(sk)) }
+    })
+}
+
+/// Restore a FIPS 205 `SLH-DSA-SHAKE-256f` signing key from its 128-byte serialized form.
+///
+/// # Safety
+/// `sk_bytes` (128 bytes), `out_sk`, and `out_vk` (64 bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256f_secret_from_bytes(
+    sk_bytes: *const u8,
+    out_sk: *mut *mut QryptonSlhDsa256fKeyHandle,
+    out_vk: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sk.is_null() || out_vk.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let raw = unsafe { slice_from_raw(sk_bytes, SLH_DSA_256F_SK_LEN)? };
+        let sk = SlhDsa256fSigningKey::from_bytes(raw).map_err(map_err)?;
+        let vk_bytes = sk.verifying_key().to_bytes();
+        if vk_bytes.len() != SLH_DSA_256F_VK_LEN {
+            return Err(QRYPTON_ERR_CRYPTO_FAILURE);
+        }
+        let vk_dst = unsafe { mut_slice_from_raw(out_vk, SLH_DSA_256F_VK_LEN)? };
+        vk_dst.copy_from_slice(&vk_bytes);
+        unsafe { write_out_handle(out_sk, QryptonSlhDsa256fKeyHandle(sk)) }
+    })
+}
+
+/// Export the 128-byte serialized FIPS 205 `SLH-DSA-SHAKE-256f` secret key (for KMS/HSM backup).
+///
+/// # Safety
+/// `sk` and `out_sk_bytes` (128 writable bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256f_secret_export_bytes(
+    sk: *const QryptonSlhDsa256fKeyHandle,
+    out_sk_bytes: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sk_bytes.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let sk_h = unsafe { ref_from_raw(sk)? };
+        let exported = sk_h.0.export_bytes();
+        if exported.len() != SLH_DSA_256F_SK_LEN {
+            return Err(QRYPTON_ERR_CRYPTO_FAILURE);
+        }
+        let dst = unsafe { mut_slice_from_raw(out_sk_bytes, SLH_DSA_256F_SK_LEN)? };
+        dst.copy_from_slice(exported.as_slice());
+        Ok(())
+    })
+}
+
+/// Compute the 32-byte domain-separated SHA3-256 fingerprint of an `SLH-DSA-SHAKE-256f` verifying key.
+///
+/// # Safety
+/// `vk` (64 readable bytes) and `out_fp` (32 writable bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256f_verifying_key_fingerprint(
+    vk: *const u8,
+    out_fp: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_fp.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let vk_slice = unsafe { slice_from_raw(vk, SLH_DSA_256F_VK_LEN)? };
+        let parsed = SlhDsa256fVerifyingKey::from_bytes(vk_slice).map_err(map_err)?;
+        unsafe { write_fixed::<32>(out_fp, parsed.fingerprint()) }
+    })
+}
+
+/// Produce a FIPS 205 `SLH-DSA-SHAKE-256f` hedged signature (49,856 bytes) into `out_sig`.
+///
+/// # Safety
+/// All pointers must be valid; `out_sig` must be freed via [`qrypton_buffer_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256f_sign(
+    sk: *const QryptonSlhDsa256fKeyHandle,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    rng: *mut QryptonRngHandle,
+    out_sig: *mut QryptonBuffer,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sig.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let sk_h = unsafe { ref_from_raw(sk)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+        let msg_s = unsafe { slice_from_raw(msg, msg_len)? };
+        let ctx_s = unsafe { slice_from_raw(ctx, ctx_len)? };
+        let sig = sk_h.0.sign(msg_s, ctx_s, &mut rng_h.0).map_err(map_err)?;
+        unsafe { write_buffer(out_sig, QryptonBuffer::from_vec(sig.to_bytes(), false)) }
+    })
+}
+
+/// Strictly verify a FIPS 205 `SLH-DSA-SHAKE-256f` signature.
+///
+/// # Safety
+/// All pointers must be valid for their declared lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256f_verify(
+    vk: *const u8,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let vk_s = unsafe { slice_from_raw(vk, SLH_DSA_256F_VK_LEN)? };
+        let msg_s = unsafe { slice_from_raw(msg, msg_len)? };
+        let ctx_s = unsafe { slice_from_raw(ctx, ctx_len)? };
+        let sig_s = unsafe { slice_from_raw(sig, sig_len)? };
+        let parsed_vk = SlhDsa256fVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
+        let parsed_sig = SlhDsa256fSignature::from_bytes(sig_s).map_err(map_err)?;
+        parsed_vk.verify(msg_s, ctx_s, &parsed_sig).map_err(map_err)
+    })
+}
+
+/// Zeroize and free an `SLH-DSA-SHAKE-256f` signing key handle.
+///
+/// # Safety
+/// `sk` must be NULL or a handle returned by this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256f_secret_free(sk: *mut QryptonSlhDsa256fKeyHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !sk.is_null() {
+            drop(unsafe { Box::from_raw(sk) });
+        }
+    }));
+}
+
+/// Generate a fresh FIPS 205 `SLH-DSA-SHAKE-256s` signing keypair.
+///
+/// # Safety
+/// `rng`, `out_sk`, and `out_vk` (64 writable bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256s_keypair_generate(
+    rng: *mut QryptonRngHandle,
+    out_sk: *mut *mut QryptonSlhDsa256sKeyHandle,
+    out_vk: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sk.is_null() || out_vk.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let rng_h = unsafe { mut_from_raw(rng)? };
+        let sk = SlhDsa256sSigningKey::generate(&mut rng_h.0).map_err(map_err)?;
+        let vk_bytes = sk.verifying_key().to_bytes();
+        if vk_bytes.len() != SLH_DSA_256S_VK_LEN {
+            return Err(QRYPTON_ERR_CRYPTO_FAILURE);
+        }
+        let vk_dst = unsafe { mut_slice_from_raw(out_vk, SLH_DSA_256S_VK_LEN)? };
+        vk_dst.copy_from_slice(&vk_bytes);
+        unsafe { write_out_handle(out_sk, QryptonSlhDsa256sKeyHandle(sk)) }
+    })
+}
+
+/// Restore a FIPS 205 `SLH-DSA-SHAKE-256s` signing key from its 128-byte serialized form.
+///
+/// # Safety
+/// `sk_bytes` (128 bytes), `out_sk`, and `out_vk` (64 bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256s_secret_from_bytes(
+    sk_bytes: *const u8,
+    out_sk: *mut *mut QryptonSlhDsa256sKeyHandle,
+    out_vk: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sk.is_null() || out_vk.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let raw = unsafe { slice_from_raw(sk_bytes, SLH_DSA_256S_SK_LEN)? };
+        let sk = SlhDsa256sSigningKey::from_bytes(raw).map_err(map_err)?;
+        let vk_bytes = sk.verifying_key().to_bytes();
+        if vk_bytes.len() != SLH_DSA_256S_VK_LEN {
+            return Err(QRYPTON_ERR_CRYPTO_FAILURE);
+        }
+        let vk_dst = unsafe { mut_slice_from_raw(out_vk, SLH_DSA_256S_VK_LEN)? };
+        vk_dst.copy_from_slice(&vk_bytes);
+        unsafe { write_out_handle(out_sk, QryptonSlhDsa256sKeyHandle(sk)) }
+    })
+}
+
+/// Export the 128-byte serialized FIPS 205 `SLH-DSA-SHAKE-256s` secret key (for KMS/HSM backup).
+///
+/// # Safety
+/// `sk` and `out_sk_bytes` (128 writable bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256s_secret_export_bytes(
+    sk: *const QryptonSlhDsa256sKeyHandle,
+    out_sk_bytes: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sk_bytes.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let sk_h = unsafe { ref_from_raw(sk)? };
+        let exported = sk_h.0.export_bytes();
+        if exported.len() != SLH_DSA_256S_SK_LEN {
+            return Err(QRYPTON_ERR_CRYPTO_FAILURE);
+        }
+        let dst = unsafe { mut_slice_from_raw(out_sk_bytes, SLH_DSA_256S_SK_LEN)? };
+        dst.copy_from_slice(exported.as_slice());
+        Ok(())
+    })
+}
+
+/// Compute the 32-byte domain-separated SHA3-256 fingerprint of an `SLH-DSA-SHAKE-256s` verifying key.
+///
+/// # Safety
+/// `vk` (64 readable bytes) and `out_fp` (32 writable bytes) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256s_verifying_key_fingerprint(
+    vk: *const u8,
+    out_fp: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_fp.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let vk_slice = unsafe { slice_from_raw(vk, SLH_DSA_256S_VK_LEN)? };
+        let parsed = SlhDsa256sVerifyingKey::from_bytes(vk_slice).map_err(map_err)?;
+        unsafe { write_fixed::<32>(out_fp, parsed.fingerprint()) }
+    })
+}
+
+/// Produce a FIPS 205 `SLH-DSA-SHAKE-256s` hedged signature (29,792 bytes) into `out_sig`.
+///
+/// # Safety
+/// All pointers must be valid; `out_sig` must be freed via [`qrypton_buffer_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256s_sign(
+    sk: *const QryptonSlhDsa256sKeyHandle,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    rng: *mut QryptonRngHandle,
+    out_sig: *mut QryptonBuffer,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_sig.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let sk_h = unsafe { ref_from_raw(sk)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+        let msg_s = unsafe { slice_from_raw(msg, msg_len)? };
+        let ctx_s = unsafe { slice_from_raw(ctx, ctx_len)? };
+        let sig = sk_h.0.sign(msg_s, ctx_s, &mut rng_h.0).map_err(map_err)?;
+        unsafe { write_buffer(out_sig, QryptonBuffer::from_vec(sig.to_bytes(), false)) }
+    })
+}
+
+/// Strictly verify a FIPS 205 `SLH-DSA-SHAKE-256s` signature.
+///
+/// # Safety
+/// All pointers must be valid for their declared lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256s_verify(
+    vk: *const u8,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let vk_s = unsafe { slice_from_raw(vk, SLH_DSA_256S_VK_LEN)? };
+        let msg_s = unsafe { slice_from_raw(msg, msg_len)? };
+        let ctx_s = unsafe { slice_from_raw(ctx, ctx_len)? };
+        let sig_s = unsafe { slice_from_raw(sig, sig_len)? };
+        let parsed_vk = SlhDsa256sVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
+        let parsed_sig = SlhDsa256sSignature::from_bytes(sig_s).map_err(map_err)?;
+        parsed_vk.verify(msg_s, ctx_s, &parsed_sig).map_err(map_err)
+    })
+}
+
+/// Zeroize and free an `SLH-DSA-SHAKE-256s` signing key handle.
+///
+/// # Safety
+/// `sk` must be NULL or a handle returned by this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_slh_dsa_256s_secret_free(sk: *mut QryptonSlhDsa256sKeyHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !sk.is_null() {
+            drop(unsafe { Box::from_raw(sk) });
+        }
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// Zeroizing Key Derivation: RFC 5869 HKDF-SHA3-512
+// ---------------------------------------------------------------------------
+
+/// Derive `out_key_len` bytes using zeroizing RFC 5869 HKDF-SHA3-512 (max 16,320 bytes).
+///
+/// # Safety
+/// All non-empty slice pointers must be valid for their declared lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_hkdf_sha3_512(
+    salt: *const u8,
+    salt_len: usize,
+    ikm: *const u8,
+    ikm_len: usize,
+    info: *const u8,
+    info_len: usize,
+    out_key: *mut u8,
+    out_key_len: usize,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let salt_s = unsafe { slice_from_raw(salt, salt_len)? };
+        let ikm_s = unsafe { slice_from_raw(ikm, ikm_len)? };
+        let info_s = unsafe { slice_from_raw(info, info_len)? };
+        let out_s = unsafe { mut_slice_from_raw(out_key, out_key_len)? };
+        kdf::hkdf_sha3_512(salt_s, ikm_s, info_s, out_s).map_err(map_err)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -797,6 +1251,58 @@ pub unsafe extern "C" fn qrypton_aead_key_free(key: *mut QryptonAeadKeyHandle) {
             drop(unsafe { Box::from_raw(key) });
         }
     }));
+}
+
+/// Encrypt a file in constant `O(chunk_size)` RAM using symmetric key-committing STREAM AEAD.
+///
+/// # Safety
+/// `key`, `rng`, `input_path`, and `output_path` (UTF-8 NUL-terminated) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_aead_encrypt_file(
+    key: *const QryptonAeadKeyHandle,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    chunk_size: u32,
+    rng: *mut QryptonRngHandle,
+    out_bytes_processed: *mut u64,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let key_h = unsafe { ref_from_raw(key)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        unsafe {
+            run_file_stream(input_path, output_path, out_bytes_processed, |r, w| {
+                aead::encrypt_stream(&key_h.0, aad_s, chunk_size, &mut rng_h.0, r, w)
+            })
+        }
+    })
+}
+
+/// Decrypt a symmetric STREAM AEAD file in constant `O(chunk_size)` RAM.
+/// Removes any partial output file automatically on authentication or I/O error.
+///
+/// # Safety
+/// `key`, `input_path`, and `output_path` (UTF-8 NUL-terminated) must be valid non-NULL pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_aead_decrypt_file(
+    key: *const QryptonAeadKeyHandle,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    out_bytes_processed: *mut u64,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let key_h = unsafe { ref_from_raw(key)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        unsafe {
+            run_file_stream(input_path, output_path, out_bytes_processed, |r, w| {
+                aead::decrypt_stream(&key_h.0, aad_s, r, w)
+            })
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,6 +1564,121 @@ pub unsafe extern "C" fn qrypton_open_stream_authenticated(
 }
 
 // ---------------------------------------------------------------------------
+// Constant-RAM File Streaming (Suite 0x0003 & Suite 0x0005)
+// ---------------------------------------------------------------------------
+
+/// Seal an arbitrarily large file in constant `O(chunk_size)` RAM (`Suite 0x0003`).
+///
+/// # Safety
+/// `recipient_pk` (1600 B), `input_path`, `output_path` (UTF-8 NUL-terminated), and `rng` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_seal_file(
+    recipient_pk: *const u8,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    chunk_size: u32,
+    rng: *mut QryptonRngHandle,
+    out_bytes_processed: *mut u64,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
+        let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+        unsafe {
+            run_file_stream(input_path, output_path, out_bytes_processed, |r, w| {
+                seal_stream(&pk, aad_s, chunk_size, &mut rng_h.0, r, w)
+            })
+        }
+    })
+}
+
+/// Open an anonymous streaming hybrid envelope file in constant `O(chunk_size)` RAM (`Suite 0x0003`).
+/// Removes any partial output file automatically on authentication or I/O error.
+///
+/// # Safety
+/// `recipient_sk`, `input_path`, and `output_path` (UTF-8 NUL-terminated) must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_open_file(
+    recipient_sk: *const QryptonKemSecretKeyHandle,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    out_bytes_processed: *mut u64,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let sk_h = unsafe { ref_from_raw(recipient_sk)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        unsafe {
+            run_file_stream(input_path, output_path, out_bytes_processed, |r, w| {
+                open_stream(&sk_h.0, aad_s, r, w)
+            })
+        }
+    })
+}
+
+/// Signcrypt an arbitrarily large file in constant `O(chunk_size)` RAM (`Suite 0x0005`).
+///
+/// # Safety
+/// `sender_sk`, `recipient_pk` (1600 B), `input_path`, `output_path`, and `rng` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_seal_file_authenticated(
+    sender_sk: *const QryptonSigningKeyHandle,
+    recipient_pk: *const u8,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    chunk_size: u32,
+    rng: *mut QryptonRngHandle,
+    out_bytes_processed: *mut u64,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let sk_h = unsafe { ref_from_raw(sender_sk)? };
+        let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
+        let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+        unsafe {
+            run_file_stream(input_path, output_path, out_bytes_processed, |r, w| {
+                seal_stream_authenticated(&sk_h.0, &pk, aad_s, chunk_size, &mut rng_h.0, r, w)
+            })
+        }
+    })
+}
+
+/// Verify-before-Decrypt an authenticated streaming file in constant `O(chunk_size)` RAM (`Suite 0x0005`).
+/// Removes any partial output file automatically on verification, authentication, or I/O error.
+///
+/// # Safety
+/// `sender_vk` (2624 B), `recipient_sk`, `input_path`, and `output_path` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_open_file_authenticated(
+    sender_vk: *const u8,
+    recipient_sk: *const QryptonKemSecretKeyHandle,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    out_bytes_processed: *mut u64,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        let vk_s = unsafe { slice_from_raw(sender_vk, VERIFYING_KEY_LEN)? };
+        let vk = QryptonVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
+        let sk_h = unsafe { ref_from_raw(recipient_sk)? };
+        let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
+        unsafe {
+            run_file_stream(input_path, output_path, out_bytes_processed, |r, w| {
+                open_stream_authenticated(&vk, &sk_h.0, aad_s, r, w)
+            })
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // PQ Double Ratchet Session (PFS + PCS)
 // ---------------------------------------------------------------------------
 
@@ -1162,6 +1783,140 @@ pub unsafe extern "C" fn qrypton_session_pending_finish(
 /// `pending` must be NULL or a handle returned by [`qrypton_session_initiate`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_session_pending_free(pending: *mut QryptonPendingSessionHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !pending.is_null() {
+            drop(unsafe { Box::from_raw(pending) });
+        }
+    }));
+}
+
+/// Initiate a mutually authenticated hybrid PQ Double Ratchet session (Ed25519 + ML-DSA-87).
+///
+/// # Safety
+/// All pointers must be valid; `out_init` must have 7891 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_session_initiate_authenticated(
+    initiator_sig_sk: *const QryptonSigningKeyHandle,
+    responder_vk: *const u8,
+    responder_pk: *const u8,
+    context: *const u8,
+    context_len: usize,
+    rng: *mut QryptonRngHandle,
+    out_pending: *mut *mut QryptonPendingAuthSessionHandle,
+    out_init: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_pending.is_null() || out_init.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let sig_sk_h = unsafe { ref_from_raw(initiator_sig_sk)? };
+        let rvk_s = unsafe { slice_from_raw(responder_vk, VERIFYING_KEY_LEN)? };
+        let rvk = QryptonVerifyingKey::from_bytes(rvk_s).map_err(map_err)?;
+        let rpk_s = unsafe { slice_from_raw(responder_pk, PUBLIC_KEY_LEN)? };
+        let rpk = QryptonPublicKey::from_bytes(rpk_s).map_err(map_err)?;
+        let ctx_s = unsafe { slice_from_raw(context, context_len)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+
+        let (pending, auth_init) = QryptonSession::initiate_authenticated(
+            &sig_sk_h.0,
+            &rvk,
+            &rpk,
+            ctx_s,
+            &mut rng_h.0,
+        )
+        .map_err(map_err)?;
+        let init_bytes = auth_init.to_bytes();
+        let init_dst = unsafe { mut_slice_from_raw(out_init, AUTH_HANDSHAKE_INIT_LEN)? };
+        init_dst.copy_from_slice(&init_bytes);
+        unsafe { write_out_handle(out_pending, QryptonPendingAuthSessionHandle(pending)) }
+    })
+}
+
+/// Respond to a mutually authenticated `AuthenticatedHandshakeInit` (7891 bytes),
+/// verifying Initiator's hybrid signature before touching `responder_sk`.
+///
+/// # Safety
+/// All pointers must be valid; `init` and `out_response` must each have 7891 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_session_respond_authenticated(
+    responder_sig_sk: *const QryptonSigningKeyHandle,
+    responder_sk: *const QryptonKemSecretKeyHandle,
+    initiator_vk: *const u8,
+    init: *const u8,
+    context: *const u8,
+    context_len: usize,
+    rng: *mut QryptonRngHandle,
+    out_session: *mut *mut QryptonSessionHandle,
+    out_response: *mut u8,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_session.is_null() || out_response.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let rsig_h = unsafe { ref_from_raw(responder_sig_sk)? };
+        let rsk_h = unsafe { ref_from_raw(responder_sk)? };
+        let ivk_s = unsafe { slice_from_raw(initiator_vk, VERIFYING_KEY_LEN)? };
+        let ivk = QryptonVerifyingKey::from_bytes(ivk_s).map_err(map_err)?;
+        let init_s = unsafe { slice_from_raw(init, AUTH_HANDSHAKE_INIT_LEN)? };
+        let parsed_init = AuthenticatedHandshakeInit::from_bytes(init_s).map_err(map_err)?;
+        let ctx_s = unsafe { slice_from_raw(context, context_len)? };
+        let rng_h = unsafe { mut_from_raw(rng)? };
+
+        let (session, resp) = QryptonSession::respond_authenticated(
+            &rsig_h.0,
+            &rsk_h.0,
+            &ivk,
+            &parsed_init,
+            ctx_s,
+            &mut rng_h.0,
+        )
+        .map_err(map_err)?;
+        let resp_bytes = resp.to_bytes();
+        let resp_dst = unsafe { mut_slice_from_raw(out_response, AUTH_HANDSHAKE_RESPONSE_LEN)? };
+        resp_dst.copy_from_slice(&resp_bytes);
+        unsafe { write_out_handle(out_session, QryptonSessionHandle(session)) }
+    })
+}
+
+/// Consume `*pending_ptr` (nulling it out immediately to enforce single-use),
+/// verify Responder's hybrid signature over the handshake transcript, and establish the session.
+///
+/// # Safety
+/// `pending_ptr`, `*pending_ptr`, `response` (7891 bytes), and `out_session` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_session_pending_auth_finish(
+    pending_ptr: *mut *mut QryptonPendingAuthSessionHandle,
+    response: *const u8,
+    out_session: *mut *mut QryptonSessionHandle,
+) -> QryptonStatus {
+    ffi_guard(|| {
+        if out_session.is_null() {
+            return Err(QRYPTON_ERR_NULL_POINTER);
+        }
+        let slot = unsafe { mut_from_raw(pending_ptr)? };
+        let raw_pending = *slot;
+        if raw_pending.is_null() {
+            return Err(QRYPTON_ERR_INVALID_STATE);
+        }
+        // Null out caller's handle immediately so reuse is impossible even on error.
+        *slot = ptr::null_mut();
+        let pending = unsafe { Box::from_raw(raw_pending) };
+
+        let resp_s = unsafe { slice_from_raw(response, AUTH_HANDSHAKE_RESPONSE_LEN)? };
+        let parsed_resp = AuthenticatedHandshakeResponse::from_bytes(resp_s).map_err(map_err)?;
+        let session = pending.0.finish(&parsed_resp).map_err(map_err)?;
+        unsafe { write_out_handle(out_session, QryptonSessionHandle(session)) }
+    })
+}
+
+/// Zeroize and free an unconsumed mutually authenticated pending session handle.
+///
+/// # Safety
+/// `pending` must be NULL or a handle returned by [`qrypton_session_initiate_authenticated`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qrypton_session_pending_auth_free(
+    pending: *mut QryptonPendingAuthSessionHandle,
+) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !pending.is_null() {
             drop(unsafe { Box::from_raw(pending) });

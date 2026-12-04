@@ -186,6 +186,17 @@ pub(crate) fn hkdf(salt: &[u8], ikm: &[u8], info: &[&[u8]], out: &mut [u8]) -> R
     hkdf_expand(&prk, info, out)
 }
 
+/// Public zeroizing RFC 5869 HKDF-SHA3-512 key derivation (`salt`, `ikm`, `info` -> `out`).
+///
+/// Every intermediate key block, HMAC pad (`ipad`/`opad`), PRK, and SHA3-512 sponge state
+/// is deterministically wiped on drop (including across panic unwinds).
+///
+/// # Errors
+/// Returns [`QryptonError::CryptoFailure`] if `out.len() > 255 * 64` (16,320 bytes).
+pub fn hkdf_sha3_512(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
+    hkdf(salt, ikm, &[info], out)
+}
+
 /// Transcript hash of one hybrid encapsulation.
 pub(crate) fn kem_transcript(
     suite: u16,
