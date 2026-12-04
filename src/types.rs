@@ -60,6 +60,8 @@ pub enum CipherSuite {
     HybridStream = 0x0003,
     /// `0x0004`: X25519 + ML-KEM-1024 + HKDF-SHA3-512 + PQ Double Ratchet + Key-Committing XChaCha20-Poly1305.
     HybridRatchet = 0x0004,
+    /// `0x0005`: X25519 + ML-KEM-1024 + Ed25519 + ML-DSA-87 + HKDF-SHA3-512 + STREAM Key-Committing XChaCha20-Poly1305.
+    HybridStreamAuthenticated = 0x0005,
 }
 
 impl CipherSuite {
@@ -80,6 +82,7 @@ impl CipherSuite {
             0x0002 => Ok(Self::HybridSigncrypted),
             0x0003 => Ok(Self::HybridStream),
             0x0004 => Ok(Self::HybridRatchet),
+            0x0005 => Ok(Self::HybridStreamAuthenticated),
             _ => Err(QryptonError::UnsupportedSuite),
         }
     }

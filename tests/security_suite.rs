@@ -15,16 +15,21 @@ use qrypton::aead::{
     self, MIN_CHUNK_SIZE, StreamDecryptor, StreamEncryptor, decrypt_stream, encrypt_stream,
 };
 use qrypton::kem::{self, KEM_CIPHERTEXT_LEN, PUBLIC_KEY_LEN, X25519_CT_LEN};
-use qrypton::ratchet::{HandshakeInit, HandshakeResponse, PendingSession, QryptonSession};
+use qrypton::ratchet::{
+    AUTH_HANDSHAKE_INIT_LEN, AUTH_HANDSHAKE_RESPONSE_LEN, AuthenticatedHandshakeInit,
+    AuthenticatedHandshakeResponse, HandshakeInit, HandshakeResponse, PendingAuthenticatedSession,
+    PendingSession, QryptonSession,
+};
 use qrypton::sig::{self, ED25519_SIG_LEN, SIGNATURE_LEN};
 use qrypton::types::{
     CipherSuite, ENVELOPE_HEADER_LEN, EnvelopeHeader, NONCE_LEN, QRYPTON_MAGIC, QryptonAeadKey,
     QryptonCiphertext, QryptonNonce, QryptonPlaintext, QryptonSharedSecret,
 };
 use qrypton::{
-    QryptonEphemeralSecret, QryptonError, QryptonKemCiphertext, QryptonPublicKey, QryptonRng,
-    QryptonSecretKey, QryptonSignature, QryptonSigningKey, QryptonVerifyingKey, Result,
-    harden_process, open, open_authenticated, open_stream, seal, seal_authenticated, seal_stream,
+    AUTH_STREAM_ENVELOPE_PREAMBLE_LEN, QryptonEphemeralSecret, QryptonError, QryptonKemCiphertext,
+    QryptonPublicKey, QryptonRng, QryptonSecretKey, QryptonSignature, QryptonSigningKey,
+    QryptonVerifyingKey, Result, harden_process, open, open_authenticated, open_stream,
+    open_stream_authenticated, seal, seal_authenticated, seal_stream, seal_stream_authenticated,
 };
 use std::io::Cursor;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -518,8 +523,10 @@ fn all_secret_types_implement_zeroize_on_drop() {
     assert_zeroize_on_drop::<QryptonAeadKey>();
     assert_zeroize_on_drop::<QryptonNonce>();
     assert_zeroize_on_drop::<QryptonPlaintext>();
+    assert_zeroize_on_drop::<QryptonRng>();
     assert_zeroize_on_drop::<QryptonSession>();
     assert_zeroize_on_drop::<PendingSession>();
+    assert_zeroize_on_drop::<PendingAuthenticatedSession>();
     assert_zeroize_on_drop::<StreamEncryptor>();
     assert_zeroize_on_drop::<StreamDecryptor>();
 
@@ -662,5 +669,395 @@ fn slh_dsa_256f_and_256s_root_of_trust() -> Result<()> {
     let vk_s = sig::root::SlhDsa256sVerifyingKey::from_bytes(&sk_s.verifying_key().to_bytes())?;
     let sig_s = sk_s.sign(firmware, b"root-ca", &mut rng)?;
     vk_s.verify(firmware, b"root-ca", &sig_s)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Extended Misuse-Resistance, Authenticated Stream & Handshake Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aead_seal_and_open_roundtrip_and_tamper_rejection() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let key = QryptonAeadKey::generate(&mut rng)?;
+    let pt = b"misuse-resistant internal-nonce payload";
+    let aad = b"aead::seal aad";
+
+    let wire1 = aead::seal(&key, pt, aad, &mut rng)?;
+    let wire2 = aead::seal(&key, pt, aad, &mut rng)?;
+    assert_ne!(
+        wire1, wire2,
+        "aead::seal must sample a fresh CSPRNG nonce internally"
+    );
+
+    let recovered = aead::open(&key, &wire1, aad)?;
+    assert_eq!(recovered.as_slice(), pt);
+
+    // Wrong AAD -> AuthenticationFailed.
+    assert_eq!(
+        aead::open(&key, &wire1, b"wrong-aad").err(),
+        Some(QryptonError::AuthenticationFailed)
+    );
+
+    // 1-bit ciphertext tamper -> AuthenticationFailed.
+    let mut tampered = wire1.clone();
+    if let Some(last) = tampered.last_mut() {
+        *last ^= 0x01;
+    }
+    assert_eq!(
+        aead::open(&key, &tampered, aad).err(),
+        Some(QryptonError::AuthenticationFailed)
+    );
+    Ok(())
+}
+
+#[test]
+fn authenticated_stream_sign_then_encrypt_roundtrip_and_tamper_attacks() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let (alice_sk, alice_vk) = sig::generate_keypair(&mut rng)?;
+    let (bob_sk, bob_pk) = kem::generate_keypair(&mut rng)?;
+    let (_eve_sk, eve_vk) = sig::generate_keypair(&mut rng)?;
+    let (mallory_sk, _mallory_pk) = kem::generate_keypair(&mut rng)?;
+
+    let aad = b"auth-stream-aad";
+    // > 2 chunks at MIN_CHUNK_SIZE to exercise multi-chunk STREAM framing.
+    let payload: Vec<u8> = (0u8..=255)
+        .cycle()
+        .take((MIN_CHUNK_SIZE as usize) * 2 + 321)
+        .collect();
+
+    let mut wire = Vec::new();
+    let written = seal_stream_authenticated(
+        &alice_sk,
+        &bob_pk,
+        aad,
+        MIN_CHUNK_SIZE,
+        &mut rng,
+        &mut Cursor::new(&payload),
+        &mut wire,
+    )?;
+    assert_eq!(written, payload.len() as u64);
+
+    // Confirm wire prefix carries "QRYP" || version(1) || CipherSuite::HybridStreamAuthenticated(0x0005).
+    let prefix = wire.get(..7).ok_or(QryptonError::InvalidLength)?;
+    assert_eq!(prefix.get(..4), Some(QRYPTON_MAGIC.as_slice()));
+    assert_eq!(prefix.get(4), Some(&1u8));
+    let suite_bytes: [u8; 2] = prefix
+        .get(5..7)
+        .ok_or(QryptonError::InvalidLength)?
+        .try_into()
+        .map_err(|_| QryptonError::InvalidLength)?;
+    assert_eq!(
+        CipherSuite::from_id(u16::from_be_bytes(suite_bytes))?,
+        CipherSuite::HybridStreamAuthenticated
+    );
+
+    // Legitimate decryption succeeds.
+    let mut decrypted = Vec::new();
+    let read_back =
+        open_stream_authenticated(&alice_vk, &bob_sk, aad, &mut Cursor::new(&wire), &mut decrypted)?;
+    assert_eq!(read_back, payload.len() as u64);
+    assert_eq!(decrypted, payload);
+
+    // Verify-before-Decapsulate: tampering a byte inside KEM ciphertext (offset 7 + 10)
+    // rejects immediately with VerificationFailed before touching recipient secret key.
+    let mut tampered_kem = wire.clone();
+    if let Some(b) = tampered_kem.get_mut(7 + 10) {
+        *b ^= 0x80;
+    }
+    let mut out = Vec::new();
+    assert_eq!(
+        open_stream_authenticated(
+            &alice_vk,
+            &bob_sk,
+            aad,
+            &mut Cursor::new(&tampered_kem),
+            &mut out
+        ),
+        Err(QryptonError::VerificationFailed)
+    );
+
+    // Tampering inside signature bytes -> VerificationFailed.
+    let mut tampered_sig = wire.clone();
+    if let Some(b) = tampered_sig.get_mut(7 + KEM_CIPHERTEXT_LEN + 10) {
+        *b ^= 0x01;
+    }
+    out.clear();
+    assert_eq!(
+        open_stream_authenticated(
+            &alice_vk,
+            &bob_sk,
+            aad,
+            &mut Cursor::new(&tampered_sig),
+            &mut out
+        ),
+        Err(QryptonError::VerificationFailed)
+    );
+
+    // Tampering STREAM header suite byte -> UnsupportedSuite.
+    let mut tampered_stream_suite = wire.clone();
+    if let Some(b) = tampered_stream_suite.get_mut(AUTH_STREAM_ENVELOPE_PREAMBLE_LEN + 5) {
+        *b ^= 0x01;
+    }
+    out.clear();
+    assert_eq!(
+        open_stream_authenticated(
+            &alice_vk,
+            &bob_sk,
+            aad,
+            &mut Cursor::new(&tampered_stream_suite),
+            &mut out
+        ),
+        Err(QryptonError::UnsupportedSuite)
+    );
+
+    // Tampering STREAM salt inside the STREAM header after the signed preamble -> AuthenticationFailed.
+    let mut tampered_salt = wire.clone();
+    if let Some(b) = tampered_salt.get_mut(AUTH_STREAM_ENVELOPE_PREAMBLE_LEN + 15) {
+        *b ^= 0x01;
+    }
+    out.clear();
+    assert_eq!(
+        open_stream_authenticated(
+            &alice_vk,
+            &bob_sk,
+            aad,
+            &mut Cursor::new(&tampered_salt),
+            &mut out
+        ),
+        Err(QryptonError::AuthenticationFailed)
+    );
+
+    // Wrong sender verifying key -> VerificationFailed.
+    out.clear();
+    assert_eq!(
+        open_stream_authenticated(&eve_vk, &bob_sk, aad, &mut Cursor::new(&wire), &mut out),
+        Err(QryptonError::VerificationFailed)
+    );
+
+    // Wrong AAD fails preamble verification -> VerificationFailed.
+    out.clear();
+    assert_eq!(
+        open_stream_authenticated(
+            &alice_vk,
+            &bob_sk,
+            b"wrong-aad",
+            &mut Cursor::new(&wire),
+            &mut out
+        ),
+        Err(QryptonError::VerificationFailed)
+    );
+
+    // Wrong recipient secret key -> VerificationFailed (recipient PK bound in signature before decapsulation).
+    out.clear();
+    assert_eq!(
+        open_stream_authenticated(
+            &alice_vk,
+            &mallory_sk,
+            aad,
+            &mut Cursor::new(&wire),
+            &mut out
+        ),
+        Err(QryptonError::VerificationFailed)
+    );
+
+    // Chunk body tamper -> AuthenticationFailed.
+    let mut tampered_body = wire.clone();
+    if let Some(last) = tampered_body.last_mut() {
+        *last ^= 0x01;
+    }
+    out.clear();
+    assert_eq!(
+        open_stream_authenticated(
+            &alice_vk,
+            &bob_sk,
+            aad,
+            &mut Cursor::new(&tampered_body),
+            &mut out
+        ),
+        Err(QryptonError::AuthenticationFailed)
+    );
+
+    // Truncated stream -> error.
+    let truncated = wire
+        .get(..wire.len().saturating_sub(10))
+        .ok_or(QryptonError::InvalidLength)?;
+    out.clear();
+    assert!(
+        open_stream_authenticated(&alice_vk, &bob_sk, aad, &mut Cursor::new(truncated), &mut out)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn mutually_authenticated_ratchet_handshake_and_tamper_attacks() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let (alice_sig_sk, alice_sig_vk) = sig::generate_keypair(&mut rng)?;
+    let (bob_sig_sk, bob_sig_vk) = sig::generate_keypair(&mut rng)?;
+    let (bob_kem_sk, bob_kem_pk) = kem::generate_keypair(&mut rng)?;
+    let (_rogue_sk, rogue_vk) = sig::generate_keypair(&mut rng)?;
+    let ctx = b"qrypton-mutual-auth-handshake";
+
+    let (pending, init_msg) =
+        QryptonSession::initiate_authenticated(&alice_sig_sk, &bob_sig_vk, &bob_kem_pk, ctx, &mut rng)?;
+    let init_bytes = init_msg.to_bytes();
+    assert_eq!(init_bytes.len(), AUTH_HANDSHAKE_INIT_LEN);
+    let init_rt = AuthenticatedHandshakeInit::from_bytes(&init_bytes)?;
+
+    // Wrong initiator identity rejected before KEM decapsulation (Verify-before-Decapsulate).
+    assert_eq!(
+        QryptonSession::respond_authenticated(
+            &bob_sig_sk,
+            &bob_kem_sk,
+            &rogue_vk,
+            &init_rt,
+            ctx,
+            &mut rng,
+        )
+        .err(),
+        Some(QryptonError::VerificationFailed)
+    );
+
+    // 1-bit tamper on AuthenticatedHandshakeInit -> VerificationFailed.
+    let mut bad_init = init_bytes.clone();
+    if let Some(b) = bad_init.get_mut(10) {
+        *b ^= 0x01;
+    }
+    let bad_init_msg = AuthenticatedHandshakeInit::from_bytes(&bad_init)?;
+    assert_eq!(
+        QryptonSession::respond_authenticated(
+            &bob_sig_sk,
+            &bob_kem_sk,
+            &alice_sig_vk,
+            &bad_init_msg,
+            ctx,
+            &mut rng,
+        )
+        .err(),
+        Some(QryptonError::VerificationFailed)
+    );
+
+    // Valid responder transition.
+    let (mut bob, resp_msg) = QryptonSession::respond_authenticated(
+        &bob_sig_sk,
+        &bob_kem_sk,
+        &alice_sig_vk,
+        &init_rt,
+        ctx,
+        &mut rng,
+    )?;
+    let resp_bytes = resp_msg.to_bytes();
+    assert_eq!(resp_bytes.len(), AUTH_HANDSHAKE_RESPONSE_LEN);
+    let resp_rt = AuthenticatedHandshakeResponse::from_bytes(&resp_bytes)?;
+
+    // 1-bit tamper on AuthenticatedHandshakeResponse -> VerificationFailed without consuming pending cleanly via finish on clone/fresh.
+    let (pending_for_tamper, init_2) =
+        QryptonSession::initiate_authenticated(&alice_sig_sk, &bob_sig_vk, &bob_kem_pk, ctx, &mut rng)?;
+    let (_bob_2, resp_2) = QryptonSession::respond_authenticated(
+        &bob_sig_sk,
+        &bob_kem_sk,
+        &alice_sig_vk,
+        &init_2,
+        ctx,
+        &mut rng,
+    )?;
+    let mut bad_resp = resp_2.to_bytes();
+    if let Some(b) = bad_resp.get_mut(5) {
+        *b ^= 0x01;
+    }
+    let bad_resp_msg = AuthenticatedHandshakeResponse::from_bytes(&bad_resp)?;
+    assert_eq!(
+        pending_for_tamper.finish(&bad_resp_msg).err(),
+        Some(QryptonError::VerificationFailed)
+    );
+
+    // Complete first session and verify bidirectional Double Ratchet messaging.
+    let mut alice = pending.finish(&resp_rt)?;
+    assert_eq!(alice.session_id(), bob.session_id());
+
+    let msg_a = b"authenticated PQC message #1";
+    let wire_a = alice.encrypt_message(msg_a, b"h1")?;
+    assert_eq!(bob.decrypt_message(&wire_a, b"h1")?.as_slice(), msg_a);
+
+    let msg_b = b"authenticated PQC reply #1";
+    let wire_b = bob.encrypt_message(msg_b, b"h2")?;
+    assert_eq!(alice.decrypt_message(&wire_b, b"h2")?.as_slice(), msg_b);
+
+    let wire_c = alice.ratchet_send(b"auth-kem-ratchet-1", b"h3", &mut rng)?;
+    assert_eq!(
+        bob.decrypt_message(&wire_c, b"h3")?.as_slice(),
+        b"auth-kem-ratchet-1"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(unsafe_code, clippy::panic)]
+fn shared_secret_and_locked_secret_memory_zeroization() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let (_sk, pk) = kem::generate_keypair(&mut rng)?;
+    let (_ct, ss) = kem::encapsulate(&pk, &mut rng)?;
+
+    assert_eq!(core::mem::size_of::<QryptonSharedSecret>(), 32);
+    assert!(ss.as_bytes().iter().any(|&b| b != 0));
+
+    // Drop via drop_in_place on live MaybeUninit slot and verify volatile zeroization.
+    let mut ss_slot = core::mem::MaybeUninit::new(ss);
+    // SAFETY: `ss_slot` is initialized and remains live for volatile byte inspection.
+    unsafe {
+        core::ptr::drop_in_place(ss_slot.as_mut_ptr());
+        let ptr = ss_slot.as_ptr().cast::<u8>();
+        for i in 0..32 {
+            let byte = core::ptr::read_volatile(ptr.add(i));
+            assert_eq!(
+                byte, 0x00,
+                "QryptonSharedSecret byte {i} was NOT zeroized on drop"
+            );
+        }
+    }
+
+    // Panic-unwind zeroization for QryptonSharedSecret.
+    let (_ct2, ss2) = kem::encapsulate(&pk, &mut rng)?;
+    let mut ss_unwind = core::mem::MaybeUninit::new(ss2);
+    struct SharedSecretUnwind(*mut QryptonSharedSecret);
+    impl Drop for SharedSecretUnwind {
+        fn drop(&mut self) {
+            // SAFETY: pointer refers to live `ss_unwind` owned by enclosing frame.
+            unsafe {
+                core::ptr::drop_in_place(self.0);
+            }
+        }
+    }
+    let ss_ptr = ss_unwind.as_mut_ptr();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = SharedSecretUnwind(ss_ptr);
+        panic!("simulated panic holding QryptonSharedSecret");
+    }));
+    assert!(res.is_err());
+    // SAFETY: `ss_unwind` was dropped during unwind and remains live stack storage.
+    unsafe {
+        let ptr = ss_unwind.as_ptr().cast::<u8>();
+        for i in 0..32 {
+            let byte = core::ptr::read_volatile(ptr.add(i));
+            assert_eq!(
+                byte, 0x00,
+                "QryptonSharedSecret byte {i} was NOT zeroized during panic unwind"
+            );
+        }
+    }
+
+    #[cfg(feature = "region")]
+    {
+        let secret = qrypton::LockedSecret::<32>::try_from_slice(&[0x5A; 32])?;
+        assert_eq!(secret.len(), 32);
+        assert!(!secret.is_empty());
+        assert_eq!(secret.as_slice(), &[0x5A; 32]);
+        assert_eq!(
+            qrypton::LockedSecret::<32>::try_from_slice(&[0x5A; 31]).err(),
+            Some(QryptonError::InvalidLength)
+        );
+    }
+
     Ok(())
 }

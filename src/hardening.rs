@@ -135,6 +135,38 @@ impl<const N: usize> LockedSecret<N> {
     pub fn expose_mut(&mut self) -> &mut [u8; N] {
         &mut self.data
     }
+
+    /// Construct a page-locked secret from an exact-length byte slice.
+    ///
+    /// # Errors
+    /// * [`QryptonError::InvalidLength`] if `slice.len() != N`.
+    /// * [`QryptonError::HardeningUnavailable`] if OS page locking fails.
+    pub fn try_from_slice(slice: &[u8]) -> Result<Self> {
+        let arr: &[u8; N] = slice
+            .try_into()
+            .map_err(|_| QryptonError::InvalidLength)?;
+        let mut locked = Self::zeroed()?;
+        locked.data.copy_from_slice(arr);
+        Ok(locked)
+    }
+
+    /// Borrow the locked bytes as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    /// Length of this locked buffer in bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        N
+    }
+
+    /// Returns `true` when `N == 0`.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        N == 0
+    }
 }
 
 #[cfg(feature = "region")]

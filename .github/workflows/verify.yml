@@ -1,0 +1,42 @@
+name: Verify Qrypton
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# This workflow only reads the repository. Publishing is intentionally a separate,
+# explicitly authorized release operation.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust core and FFI
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install the supported Rust toolchain
+        run: >-
+          rustup toolchain install 1.85.0 --profile minimal &&
+          rustup component add --toolchain 1.85.0 rustfmt clippy
+
+      - name: Lint all feature combinations used by the workspace
+        run: cargo +1.85.0 clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run all Rust tests
+        run: cargo +1.85.0 test --workspace --all-features
+
+      - name: Build release C ABI
+        run: cargo +1.85.0 build --release -p qrypton-ffi
+
+      - name: Verify the C11 binding against the release ABI
+        run: >-
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude bindings/c/test_qrypton.c
+          -Ltarget/release -lqrypton_ffi -Wl,-rpath,"$GITHUB_WORKSPACE/target/release"
+          -o target/test_c && ./target/test_c

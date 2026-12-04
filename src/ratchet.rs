@@ -32,6 +32,7 @@ use crate::kem::{
     QryptonSecretKey,
 };
 use crate::rng::QryptonRng;
+use crate::sig::{QryptonSignature, QryptonSigningKey, QryptonVerifyingKey, SIGNATURE_LEN};
 use crate::types::{
     CipherSuite, ENVELOPE_HEADER_LEN, EnvelopeHeader, NONCE_LEN, QryptonAeadKey,
     QryptonCiphertext, QryptonNonce, QryptonPlaintext, QryptonSharedSecret, SecretBytes,
@@ -44,6 +45,15 @@ pub const HANDSHAKE_INIT_LEN: usize = KEM_CIPHERTEXT_LEN + PUBLIC_KEY_LEN;
 
 /// Exact wire byte length of a [`HandshakeResponse`] (`1600 + 1600 = 3200` bytes).
 pub const HANDSHAKE_RESPONSE_LEN: usize = KEM_CIPHERTEXT_LEN + PUBLIC_KEY_LEN;
+
+/// Exact wire byte length of an [`AuthenticatedHandshakeInit`] (`3200 + 4691 = 7891` bytes).
+pub const AUTH_HANDSHAKE_INIT_LEN: usize = HANDSHAKE_INIT_LEN + SIGNATURE_LEN;
+
+/// Exact wire byte length of an [`AuthenticatedHandshakeResponse`] (`3200 + 4691 = 7891` bytes).
+pub const AUTH_HANDSHAKE_RESPONSE_LEN: usize = HANDSHAKE_RESPONSE_LEN + SIGNATURE_LEN;
+
+/// Context label for mutually authenticated PQ handshake signatures.
+const AUTH_HS_SIG_CTX: &[u8] = b"qrypton-ratchet-auth-v1";
 
 /// Fixed metadata prefix inside every ratchet frame payload:
 /// `flag (1 B) || epoch (8 B) || counter (8 B) = 17` bytes.
@@ -266,7 +276,7 @@ pub struct PendingSession {
     init: HandshakeInit,
     initiator_ephemeral_sk: QryptonSecretKey,
     ss_static: QryptonSharedSecret,
-    context: Vec<u8>,
+    context: Zeroizing<Vec<u8>>,
 }
 
 impl PendingSession {
@@ -354,7 +364,7 @@ impl QryptonSession {
             init: init.clone(),
             initiator_ephemeral_sk,
             ss_static,
-            context: context.to_vec(),
+            context: Zeroizing::new(context.to_vec()),
         };
         Ok((pending, init))
     }
@@ -722,6 +732,237 @@ impl fmt::Debug for QryptonSession {
 }
 
 impl ZeroizeOnDrop for QryptonSession {}
+
+/// Mutually authenticated handshake init message: `HandshakeInit (3200 B) || HybridSignature (4691 B)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthenticatedHandshakeInit {
+    init: HandshakeInit,
+    signature: QryptonSignature,
+}
+
+impl AuthenticatedHandshakeInit {
+    /// Serialize to exact canonical wire bytes (`7891` bytes).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AUTH_HANDSHAKE_INIT_LEN);
+        out.extend_from_slice(&self.init.to_bytes());
+        out.extend_from_slice(&self.signature.to_bytes());
+        out
+    }
+
+    /// Strictly deserialize from exact-length canonical bytes.
+    ///
+    /// # Errors
+    /// Returns [`QryptonError::InvalidLength`] or [`QryptonError::InvalidEncoding`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != AUTH_HANDSHAKE_INIT_LEN {
+            return Err(QryptonError::InvalidLength);
+        }
+        let (init_slice, sig_slice) = bytes.split_at(HANDSHAKE_INIT_LEN);
+        let init = HandshakeInit::from_bytes(init_slice)?;
+        let signature = QryptonSignature::from_bytes(sig_slice)?;
+        Ok(Self { init, signature })
+    }
+}
+
+impl fmt::Debug for AuthenticatedHandshakeInit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AuthenticatedHandshakeInit({AUTH_HANDSHAKE_INIT_LEN} bytes)")
+    }
+}
+
+/// Mutually authenticated handshake response message: `HandshakeResponse (3200 B) || HybridSignature (4691 B)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthenticatedHandshakeResponse {
+    response: HandshakeResponse,
+    signature: QryptonSignature,
+}
+
+impl AuthenticatedHandshakeResponse {
+    /// Serialize to exact canonical wire bytes (`7891` bytes).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AUTH_HANDSHAKE_RESPONSE_LEN);
+        out.extend_from_slice(&self.response.to_bytes());
+        out.extend_from_slice(&self.signature.to_bytes());
+        out
+    }
+
+    /// Strictly deserialize from exact-length canonical bytes.
+    ///
+    /// # Errors
+    /// Returns [`QryptonError::InvalidLength`] or [`QryptonError::InvalidEncoding`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != AUTH_HANDSHAKE_RESPONSE_LEN {
+            return Err(QryptonError::InvalidLength);
+        }
+        let (resp_slice, sig_slice) = bytes.split_at(HANDSHAKE_RESPONSE_LEN);
+        let response = HandshakeResponse::from_bytes(resp_slice)?;
+        let signature = QryptonSignature::from_bytes(sig_slice)?;
+        Ok(Self { response, signature })
+    }
+}
+
+impl fmt::Debug for AuthenticatedHandshakeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AuthenticatedHandshakeResponse({AUTH_HANDSHAKE_RESPONSE_LEN} bytes)"
+        )
+    }
+}
+
+/// Single-use Initiator state for a mutually authenticated hybrid handshake.
+pub struct PendingAuthenticatedSession {
+    pending: PendingSession,
+    responder_vk: QryptonVerifyingKey,
+    initiator_vk_fp: [u8; 32],
+    init_bytes: Vec<u8>,
+    raw_context: Zeroizing<Vec<u8>>,
+}
+
+impl PendingAuthenticatedSession {
+    /// Verify the Responder's hybrid Ed25519 + ML-DSA-87 signature over the full handshake
+    /// transcript *before* decapsulating, then establish [`QryptonSession`].
+    ///
+    /// # Errors
+    /// Returns [`QryptonError::VerificationFailed`] on invalid signature or propagates KEM/KDF errors.
+    pub fn finish(self, response: &AuthenticatedHandshakeResponse) -> Result<QryptonSession> {
+        let resp_bytes = response.response.to_bytes();
+        let transcript = kdf::sha3_512_lp(&[
+            b"QRYPTON-RATCHET-AUTH-RESP-v1",
+            &self.pending.responder_static_fp,
+            &self.initiator_vk_fp,
+            self.responder_vk.fingerprint(),
+            &self.init_bytes,
+            &resp_bytes,
+            self.raw_context.as_slice(),
+        ]);
+        self.responder_vk
+            .verify(&transcript, AUTH_HS_SIG_CTX, &response.signature)?;
+        self.pending.finish(&response.response)
+    }
+}
+
+impl fmt::Debug for PendingAuthenticatedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingAuthenticatedSession([REDACTED])")
+    }
+}
+
+impl ZeroizeOnDrop for PendingAuthenticatedSession {}
+
+impl QryptonSession {
+    /// Initiator step 1 (mutually authenticated Zero-Trust handshake):
+    /// establishes ephemeral KEM state, binds both peers' verifying-key identities into the
+    /// session context, and signs `HandshakeInit` with `initiator_sig_sk`.
+    ///
+    /// # Errors
+    /// * [`QryptonError::ContextTooLong`] if `context.len() > 255`.
+    /// * Propagates CSPRNG, KEM, or signature errors.
+    pub fn initiate_authenticated(
+        initiator_sig_sk: &QryptonSigningKey,
+        responder_vk: &QryptonVerifyingKey,
+        responder_pk: &QryptonPublicKey,
+        context: &[u8],
+        rng: &mut QryptonRng,
+    ) -> Result<(PendingAuthenticatedSession, AuthenticatedHandshakeInit)> {
+        if context.len() > 255 {
+            return Err(QryptonError::ContextTooLong);
+        }
+        let responder_static_fp = responder_pk.fingerprint();
+        let initiator_vk_fp = *initiator_sig_sk.verifying_key().fingerprint();
+        let responder_vk_fp = *responder_vk.fingerprint();
+
+        let bound_ctx = kdf::sha3_256_lp(&[
+            b"QRYPTON-RATCHET-MUTUAL-CTX-v1",
+            &initiator_vk_fp,
+            &responder_vk_fp,
+            context,
+        ]);
+        let (pending, init) = Self::initiate(responder_pk, &bound_ctx, rng)?;
+        let init_bytes = init.to_bytes();
+
+        let transcript = kdf::sha3_512_lp(&[
+            b"QRYPTON-RATCHET-AUTH-INIT-v1",
+            &responder_static_fp,
+            &initiator_vk_fp,
+            &responder_vk_fp,
+            &init_bytes,
+            context,
+        ]);
+        let signature = initiator_sig_sk.sign(&transcript, AUTH_HS_SIG_CTX, rng)?;
+
+        let auth_init = AuthenticatedHandshakeInit { init, signature };
+        let auth_pending = PendingAuthenticatedSession {
+            pending,
+            responder_vk: responder_vk.clone(),
+            initiator_vk_fp,
+            init_bytes,
+            raw_context: Zeroizing::new(context.to_vec()),
+        };
+        Ok((auth_pending, auth_init))
+    }
+
+    /// Responder step (mutually authenticated Zero-Trust handshake):
+    /// verifies `initiator_vk`'s hybrid signature over `init` *before* touching `responder_sk`,
+    /// completes the hybrid handshake, and signs the complete transcript with `responder_sig_sk`.
+    ///
+    /// # Errors
+    /// * [`QryptonError::ContextTooLong`] if `context.len() > 255`.
+    /// * [`QryptonError::VerificationFailed`] if Initiator's signature is invalid.
+    /// * Propagates CSPRNG, KEM, or signing errors.
+    pub fn respond_authenticated(
+        responder_sig_sk: &QryptonSigningKey,
+        responder_sk: &QryptonSecretKey,
+        initiator_vk: &QryptonVerifyingKey,
+        auth_init: &AuthenticatedHandshakeInit,
+        context: &[u8],
+        rng: &mut QryptonRng,
+    ) -> Result<(Self, AuthenticatedHandshakeResponse)> {
+        if context.len() > 255 {
+            return Err(QryptonError::ContextTooLong);
+        }
+        let responder_static_fp = responder_sk.public_key().fingerprint();
+        let initiator_vk_fp = *initiator_vk.fingerprint();
+        let responder_vk_fp = *responder_sig_sk.verifying_key().fingerprint();
+        let init_bytes = auth_init.init.to_bytes();
+
+        // 1. Verify Initiator identity BEFORE touching static KEM secret key.
+        let init_transcript = kdf::sha3_512_lp(&[
+            b"QRYPTON-RATCHET-AUTH-INIT-v1",
+            &responder_static_fp,
+            &initiator_vk_fp,
+            &responder_vk_fp,
+            &init_bytes,
+            context,
+        ]);
+        initiator_vk.verify(&init_transcript, AUTH_HS_SIG_CTX, &auth_init.signature)?;
+
+        // 2. Establish session bound to both identities.
+        let bound_ctx = kdf::sha3_256_lp(&[
+            b"QRYPTON-RATCHET-MUTUAL-CTX-v1",
+            &initiator_vk_fp,
+            &responder_vk_fp,
+            context,
+        ]);
+        let (session, response) = Self::respond(responder_sk, &auth_init.init, &bound_ctx, rng)?;
+        let resp_bytes = response.to_bytes();
+
+        let resp_transcript = kdf::sha3_512_lp(&[
+            b"QRYPTON-RATCHET-AUTH-RESP-v1",
+            &responder_static_fp,
+            &initiator_vk_fp,
+            &responder_vk_fp,
+            &init_bytes,
+            &resp_bytes,
+            context,
+        ]);
+        let signature = responder_sig_sk.sign(&resp_transcript, AUTH_HS_SIG_CTX, rng)?;
+
+        Ok((session, AuthenticatedHandshakeResponse { response, signature }))
+    }
+}
 
 #[cfg(test)]
 mod tests {

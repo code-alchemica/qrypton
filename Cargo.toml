@@ -30,7 +30,9 @@ ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fas
 x25519-dalek = { version = "=3.0.0", default-features = false, features = ["precomputed-tables", "zeroize", "static_secrets"] }
 # Kernel CSPRNG (getrandom(2) / getentropy / BCryptGenRandom / SecRandomCopyBytes).
 getrandom = { version = "=0.4.3", default-features = false }
-hkdf = { version = "=0.13.0", default-features = false }
+# Force `zeroize` feature on transitive MAC & hash crates used by ChaCha20-Poly1305 & Ed25519.
+poly1305 = { version = "=0.9.1", default-features = false, features = ["zeroize"] }
+sha2 = { version = "=0.11.3", default-features = false, features = ["zeroize"] }
 sha3 = { version = "=0.12.0", default-features = false, features = ["zeroize"] }
 shake = { version = "=0.1.0", default-features = false, features = ["zeroize"] }
 # FIPS 204 ML-DSA. `rand_core` for hedged (randomized) signing with our CSPRNG.
@@ -63,6 +65,7 @@ hardening = ["region", "rlimit", "hw-rng"]
 
 [dev-dependencies]
 hex = "=0.4.3"
+hkdf = { version = "=0.13.0", default-features = false }
 
 [lints.rust]
 unsafe_code = "deny"
