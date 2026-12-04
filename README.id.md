@@ -8,10 +8,10 @@
 [![Rust](https://img.shields.io/badge/rust-edition%202024%20%7C%20forbid(unsafe__code)-orange)](src/lib.rs)
 [![NIST PQC](https://img.shields.io/badge/NIST%20PQC-FIPS%20203%20%7C%20204%20%7C%20205-brightgreen)](README.id.md#1-matriks-ancaman--jaminan-keamanan)
 [![Languages](https://img.shields.io/badge/bindings-10%20bahasa-purple)](README.id.md#5-kompatibilitas-multi-bahasa-10-bahasa-pemrograman)
-[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-lightgrey)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-lightgrey)](#lisensi)
 
 **Bahasa:** [English](README.md) | **Bahasa Indonesia**  
-**Dokumentasi & Demo:** [GitHub Wiki (Panduan Penggunaan)](https://github.com/code-alchemica/qrypton/wiki) · [Panduan Wiki Bahasa Indonesia](https://github.com/code-alchemica/qrypton/wiki/Panduan-Bahasa-Indonesia) · [Benchmark, Grafik & Demo (`qrypton-demo`)](https://github.com/fabrianivan/qrypton-demo)
+**Dokumentasi & Demo:** [GitHub Wiki (Panduan Penggunaan)](https://github.com/code-alchemica/qrypton/wiki) · [Panduan Wiki Bahasa Indonesia](https://github.com/code-alchemica/qrypton/wiki/Panduan-Bahasa-Indonesia) · [Panduan Password](https://github.com/code-alchemica/qrypton/wiki/Password-Security-Guide) · [Benchmark, Grafik & Demo (`qrypton-demo`)](https://github.com/fabrianivan/qrypton-demo)
 
 </div>
 
@@ -133,4 +133,7 @@ Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi ([`cr
 
 ## Lisensi
 
-Dual-licensed di bawah **Apache-2.0** atau **MIT**.
+Dual-licensed (pilih salah satu):
+
+- **[Apache License, Version 2.0](LICENSE-APACHE)** (`Apache-2.0`)
+- **[MIT License](LICENSE-MIT)** (`MIT`)

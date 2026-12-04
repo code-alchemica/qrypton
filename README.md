@@ -8,10 +8,10 @@
 [![Rust](https://img.shields.io/badge/rust-edition%202024%20%7C%20forbid(unsafe__code)-orange)](src/lib.rs)
 [![NIST PQC](https://img.shields.io/badge/NIST%20PQC-FIPS%20203%20%7C%20204%20%7C%20205-brightgreen)](README.md#1-threat-model--security-guarantees-matrix)
 [![Languages](https://img.shields.io/badge/bindings-10%20languages-purple)](README.md#5-multi-language-compatibility-10-languages)
-[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-lightgrey)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-lightgrey)](#license)
 
 **Language:** **English** | [Bahasa Indonesia](README.id.md)  
-**Docs & Resources:** [GitHub Wiki (How-To Guides)](https://github.com/code-alchemica/qrypton/wiki) · [Benchmarks, Charts & Live Examples (`qrypton-demo`)](https://github.com/fabrianivan/qrypton-demo) · [Releases](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.0)
+**Docs & Resources:** [GitHub Wiki (How-To Guides)](https://github.com/code-alchemica/qrypton/wiki) · [Password Security Guide](https://github.com/code-alchemica/qrypton/wiki/Password-Security-Guide) · [Benchmarks, Charts & Live Examples (`qrypton-demo`)](https://github.com/fabrianivan/qrypton-demo) · [Releases](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.0)
 
 </div>
 
@@ -145,6 +145,8 @@ HybridSig.Verify(VK, M, ctx, Sig):
 qrypton/
 ├── Cargo.toml                  # Exact-pinned dependencies, strict lints, release hardening
 ├── Cargo.lock                  # Deterministic lockfile
+├── LICENSE-APACHE              # Apache License, Version 2.0
+├── LICENSE-MIT                 # MIT License
 ├── README.md                   # English documentation (primary)
 ├── README.id.md                # Bahasa Indonesia documentation
 ├── include/
@@ -246,4 +248,9 @@ All language bindings share the single audited Rust core through the isolated C1
 
 ## License
 
-Dual-licensed under **Apache-2.0** or **MIT**.
+Dual-licensed under either of:
+
+- **[Apache License, Version 2.0](LICENSE-APACHE)** (`Apache-2.0`)
+- **[MIT License](LICENSE-MIT)** (`MIT`)
+
+at your option.
