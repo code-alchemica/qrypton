@@ -149,36 +149,6 @@ pub fn decrypt(
     }
 }
 
-/// Misuse-resistant one-shot AEAD encryption: generates a fresh single-use 192-bit nonce
-/// internally from `rng` and returns canonical wire bytes (`nonce || commit_tag || body`).
-///
-/// Prefer this over [`encrypt`] unless you hold a deterministically ratcheted [`QryptonNonce`].
-///
-/// # Errors
-/// Propagates entropy, payload limit, or AEAD errors.
-pub fn seal(
-    key: &QryptonAeadKey,
-    plaintext: &[u8],
-    aad: &[u8],
-    rng: &mut QryptonRng,
-) -> Result<Vec<u8>> {
-    let nonce = QryptonNonce::generate(rng)?;
-    let ct = encrypt(key, nonce, plaintext, aad)?;
-    Ok(ct.to_bytes())
-}
-
-/// Misuse-resistant one-shot AEAD decryption from canonical wire bytes produced by [`seal`].
-///
-/// Rejects malformed or truncated inputs, verifies the 256-bit CMT-4 key commitment and
-/// Poly1305 tag in constant time, and returns a self-zeroizing [`QryptonPlaintext`].
-///
-/// # Errors
-/// Propagates length, limit, or [`QryptonError::AuthenticationFailed`] errors.
-pub fn open(key: &QryptonAeadKey, ciphertext_wire: &[u8], aad: &[u8]) -> Result<QryptonPlaintext> {
-    let ct = QryptonCiphertext::from_bytes(ciphertext_wire)?;
-    decrypt(key, &ct, aad)
-}
-
 // ---------------------------------------------------------------------------
 // STREAM Online Authenticated Encryption (Chunked, Forward-Secure Re-keying)
 // ---------------------------------------------------------------------------

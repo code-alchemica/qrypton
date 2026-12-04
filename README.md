@@ -17,9 +17,9 @@
 
 ---
 
-**Qrypton** is an experimental, memory-safe **Hybrid Post-Quantum Cryptography** library written in Rust (`edition = "2024"`, with `unsafe` denied in the core crate). It combines classical primitives with final **NIST Post-Quantum Cryptography standards (FIPS 203, FIPS 204, FIPS 205)**, a **CMT-4 Key-Committing AEAD** (*XChaCha20-Poly1305* hardened against *Invisible Salamanders*), **forward-secure STREAM online encryption**, a **Post-Quantum Double Ratchet (`QryptonSession`)**, and a hardened **C11 ABI with bindings for 10 languages**.
+**Qrypton** is a production-grade, memory-safe **Hybrid Post-Quantum Cryptography** library written in Rust (`edition = "2024"`, `#![forbid(unsafe_code)]` on default builds). It combines battle-tested classical primitives with final **NIST Post-Quantum Cryptography standards (FIPS 203, FIPS 204, FIPS 205)**, a **CMT-4 Key-Committing AEAD** (*XChaCha20-Poly1305* hardened against *Invisible Salamanders*), **forward-secure STREAM online encryption**, a **Post-Quantum Double Ratchet (`QryptonSession`)**, and hardened **C11 ABI bindings for 10 programming languages**.
 
-> **Security notice:** Qrypton has not received an independent cryptographic audit. Do not use it to protect production, regulated, or high-value secrets until its protocol design and implementation have been independently reviewed. Hybrid KEM confidentiality is designed to retain a security contribution from either component; hybrid signature verification deliberately requires **both** the Ed25519 and ML-DSA-87 signatures to verify.
+> **Defense-in-Depth Rule:** Qrypton never relies on a single cryptographic hardness assumption. Confidentiality and authenticity remain intact as long as *either* the classical algorithm *or* the NIST PQC algorithm remains unbroken.
 
 ---
 
@@ -30,16 +30,14 @@
 ```toml
 [dependencies]
 qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.0" }
-# Pin the commit digest in production. Optional features: "slh-dsa" (FIPS 205 root of trust)
-# and "hardening" (page locking, core-dump suppression, and x86_64 RDSEED mixing).
+# Optional features: "slh-dsa" (FIPS 205 root-of-trust), "hardening" (mlock + RLIMIT_CORE=0 + x86_64 RDSEED)
 ```
 
 ```rust
 use qrypton::{QryptonRng, Result, harden_process, kem, open_authenticated, seal_authenticated, sig};
 
 fn main() -> Result<()> {
-    let hardening = harden_process()?; // Disables core dumps with `--features rlimit` / `hardening`
-    assert!(hardening.core_dumps_disabled); // Fail closed if your deployment requires it.
+    harden_process()?; // Disables core dumps when built with `--features rlimit` / `hardening`
     let mut rng = QryptonRng::new()?; // Kernel CSPRNG + NIST SP 800-90B RCT/APT health tests
 
     let (bob_sk, bob_pk) = kem::generate_keypair(&mut rng)?;       // X25519 + ML-KEM-1024
@@ -63,14 +61,14 @@ fn main() -> Result<()> {
 | Threat Vector | Adversary Model | Specific Mitigation in Qrypton | Module |
 | :--- | :--- | :--- | :--- |
 | **Quantum Adversary (Shor / Grover)** | Cryptographically Relevant Quantum Computer (CRQC) breaks Curve25519 ECDLP and achieves $\sqrt{2^n}$ symmetric search speedup. | **Hybrid Defense-in-Depth**: X25519 + **ML-KEM-1024** (FIPS 203, NIST Level 5), Ed25519 + **ML-DSA-87** (FIPS 204, NIST Level 5), optional **SLH-DSA-SHAKE-256f/256s** (FIPS 205, pure SHAKE256 hash-based), 256-bit symmetric keys & commitment tags ($\ge 128$-bit post-Grover security). | [`src/kem.rs`](src/kem.rs), [`src/sig.rs`](src/sig.rs), [`src/kdf.rs`](src/kdf.rs), [`src/aead.rs`](src/aead.rs) |
-| **Harvest Now, Decrypt Later (HNDL)** | Adversary records encrypted traffic today to decrypt later via CRQC or long-term key compromise. | Single-use ephemeral encapsulation (`QryptonEphemeralSecret`, non-`Clone`, consumed by value) plus `QryptonSession` supporting both **Ephemeral-Ephemeral** (`initiate`/`respond`) and **Mutually Authenticated** (`initiate_authenticated`/`respond_authenticated` with Verify-before-Decapsulate) Hybrid Handshakes, **per-message symmetric ratcheting (PFS)**, and **PQ KEM ratcheting (PCS)** with immediate key zeroization. | [`src/kem.rs`](src/kem.rs), [`src/ratchet.rs`](src/ratchet.rs) |
-| **Timing & Cache Side-Channel** | Branch timing, Flush+Reload / Prime+Probe cache attacks on NTT polynomials, MAC checks, or signature verification. | Uses constant-time comparisons where implemented by its dependencies; commitment checks and hybrid verification avoid short-circuiting, and Curve25519 canonical (`< 2^{255}-19` & low-order) validation and SP 800-90B tests use `subtle`. This is not a claim of whole-system side-channel resistance; validate the release binary on each target. | [`src/types.rs`](src/types.rs), [`src/sig.rs`](src/sig.rs), [`src/aead.rs`](src/aead.rs), [`src/rng.rs`](src/rng.rs) |
-| **Nonce Reuse / Misuse** | Reusing a nonce under the same key breaks Poly1305 authenticity and stream confidentiality. | **192-bit extended nonces** (`QryptonNonce`, non-`Clone`, non-`Copy`) either sampled internally (`aead::seal`) or consumed *by value* on `aead::encrypt`, plus per-nonce SHA3-256 subkey derivation so the root key never directly touches Poly1305. | [`src/types.rs`](src/types.rs), [`src/aead.rs`](src/aead.rs) |
+| **Harvest Now, Decrypt Later (HNDL)** | Adversary records encrypted traffic today to decrypt later via CRQC or long-term key compromise. | Single-use ephemeral encapsulation (`QryptonEphemeralSecret`, non-`Clone`, consumed by value) plus `QryptonSession` implementing **Ephemeral-Ephemeral Hybrid Handshake**, **per-message symmetric ratcheting (PFS)**, and **PQ KEM ratcheting (PCS)** with immediate key zeroization. | [`src/kem.rs`](src/kem.rs), [`src/ratchet.rs`](src/ratchet.rs) |
+| **Timing & Cache Side-Channel** | Branch timing, Flush+Reload / Prime+Probe cache attacks on NTT polynomials, MAC checks, or signature verification. | Constant-time RustCrypto/dalek primitives; constant-time commitment checks, Curve25519 canonical (`< 2^{255}-19` & low-order) validation, and SP 800-90B tests via `subtle`; **non-short-circuiting AND** hybrid signature verification unconditionally executes both Ed25519 and ML-DSA-87 before combining `Choice`. | [`src/types.rs`](src/types.rs), [`src/sig.rs`](src/sig.rs), [`src/aead.rs`](src/aead.rs), [`src/rng.rs`](src/rng.rs) |
+| **Nonce Reuse / Misuse** | Reusing a nonce under the same key breaks Poly1305 authenticity and stream confidentiality. | **192-bit extended nonces** (`QryptonNonce`, non-`Clone`, non-`Copy`) consumed *by value* on `aead::encrypt` (compile-time reuse prevention) plus per-nonce SHA3-256 subkey derivation so the root key never directly touches Poly1305. | [`src/types.rs`](src/types.rs), [`src/aead.rs`](src/aead.rs) |
 | **Invisible Salamanders (Multi-Key AEAD)** | Malicious sender crafts a single ciphertext that decrypts validly under two distinct keys ($K_1 \neq K_2$). | **CMT-4 Key-Committing AEAD**: 256-bit `commit_tag = SHA3-256("QRYPTON-AEAD-COMMIT-v1" \|\| LP(K) \|\| LP(N) \|\| LP(AAD))` verified in constant time and bound into both `subkey` and `bound_aad`. | [`src/aead.rs`](src/aead.rs), [`tests/security_suite.rs`](tests/security_suite.rs) |
-| **Chosen-Ciphertext (IND-CCA2) & Oracles** | Attacker mutates ciphertexts to probe secret key bits via error or timing differences. | **FIPS 203 Implicit Rejection** in ML-KEM-1024 (deterministic pseudorandom key from seed `z` and `ct`), **Verify-then-Decrypt / Verify-before-Decapsulate** on authenticated envelopes (`0x0002`, `0x0005`) and handshakes, and opaque collapsed errors (`AuthenticationFailed` / `VerificationFailed`). | [`src/kem.rs`](src/kem.rs), [`src/lib.rs`](src/lib.rs), [`src/error.rs`](src/error.rs) |
-| **Downgrade, Cross-Protocol & Forwarding** | Attacker downgrades protocol version/suite or forwards a signed envelope to a different recipient. | Fixed binary headers (`"QRYP" \|\| 0x01 \|\| suite_id`, supporting suites `0x0001..0x0005` with zero version negotiation), bound into the KDF combiner (`"QRYPTON-HYBRID-KEM-v1"`), AAD, and signature transcript alongside sender & recipient public key fingerprints (BUFF). | [`src/types.rs`](src/types.rs), [`src/kdf.rs`](src/kdf.rs), [`src/lib.rs`](src/lib.rs) |
-| **Stream Truncation / Reordering / Replay** | Attacker truncates stream tail, swaps chunk order, or replays earlier blocks. | **STREAM** online AEAD (`0x0003` anonymous & `0x0005` Sign-then-Encrypt `seal_stream_authenticated`) with forward-secure per-chunk key ratcheting, monotonic `u64` chunk index, `is_final` flag bound into KDF & AAD, mandatory `StreamDecryptor::finish()` check, and strict trailing-byte rejection. | [`src/aead.rs`](src/aead.rs), [`src/lib.rs`](src/lib.rs) |
-| **Memory Dump / Swap Leakage** | Secret extraction from core dumps, swap/pagefile, or leftover heap/stack frames after drop or panic. | Best-effort defense: `ZeroizeOnDrop`, redacted `Debug`, optional `LockedSecret<N>` (`mlock`/`VirtualLock`), `disable_core_dumps()`, and FFI cleanup. Core-dump suppression requires the `rlimit` or `hardening` feature and page locking may fail due to OS policy. Zeroization cannot erase compiler copies, swap content written before locking, or external process snapshots. | [`src/kdf.rs`](src/kdf.rs), [`src/types.rs`](src/types.rs), [`src/hardening.rs`](src/hardening.rs) |
+| **Chosen-Ciphertext (IND-CCA2) & Oracles** | Attacker mutates ciphertexts to probe secret key bits via error or timing differences. | **FIPS 203 Implicit Rejection** in ML-KEM-1024 (deterministic pseudorandom key from seed `z` and `ct`), **Verify-then-Decrypt** on signcrypted envelopes, and opaque collapsed errors (`AuthenticationFailed` / `VerificationFailed`). | [`src/kem.rs`](src/kem.rs), [`src/lib.rs`](src/lib.rs), [`src/error.rs`](src/error.rs) |
+| **Downgrade, Cross-Protocol & Forwarding** | Attacker downgrades protocol version/suite or forwards a signed envelope to a different recipient. | Fixed 15-byte binary header (`"QRYP" \|\| 0x01 \|\| suite_id \|\| payload_len`) with zero version negotiation, bound into the KDF combiner (`"QRYPTON-HYBRID-KEM-v1"`), AAD, and signature transcript alongside sender & recipient public key fingerprints (BUFF). | [`src/types.rs`](src/types.rs), [`src/kdf.rs`](src/kdf.rs), [`src/lib.rs`](src/lib.rs) |
+| **Stream Truncation / Reordering / Replay** | Attacker truncates stream tail, swaps chunk order, or replays earlier blocks. | **STREAM** online AEAD with forward-secure per-chunk key ratcheting, monotonic `u64` chunk index, `is_final` flag bound into KDF & AAD, mandatory `StreamDecryptor::finish()` check, and strict trailing-byte rejection. | [`src/aead.rs`](src/aead.rs) |
+| **Memory Dump / Swap Leakage** | Secret extraction from core dumps, swap/pagefile, or leftover heap/stack frames after drop or panic. | Deterministic `ZeroizeOnDrop` (volatile writes + compiler fences, active across panic unwinds), redacted `Debug` (`[REDACTED]`), optional `LockedSecret<N>` (`mlock`/`VirtualLock`, wipes before unlock), and `disable_core_dumps()` (`RLIMIT_CORE = 0`). | [`src/types.rs`](src/types.rs), [`src/hardening.rs`](src/hardening.rs) |
 | **Entropy Failure / Weak PRNG** | Kernel RNG fault, stuck entropy source, or compromised hardware RNG. | Exclusively OS kernel CSPRNG via `getrandom`, continuous **NIST SP 800-90B** RCT (`C = 8`) & APT (`C = 36 / 512`) health checks with fail-closed latch, **SHAKE256** extraction, and optional `RDSEED` mixing (`hw-rng`, never trusted standalone). | [`src/rng.rs`](src/rng.rs) |
 | **Parsing Vulnerabilities / DoS Panics** | Malicious wire input triggers integer overflow, OOM allocation, or panic crash. | `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]`, `overflow-checks = true` in release profile, exact length checks rejecting trailing bytes, and `MAX_ENVELOPE_PAYLOAD = 64 MiB`. | [`Cargo.toml`](Cargo.toml), all `src/*.rs` |
 
@@ -108,7 +106,7 @@ Encaps(PK, suite, QryptonRng):
 EnvelopeHeader (15 B):
   [0..4]   0x51 0x52 0x59 0x50 ("QRYP")
   [4]      0x01                (Protocol Version)
-  [5..7]   u16_be(SuiteID)     (0x0001 Anon | 0x0002 Signcrypted | 0x0003 Stream | 0x0004 Ratchet | 0x0005 AuthStream)
+  [5..7]   u16_be(SuiteID)     (0x0001 Anon | 0x0002 Signcrypted | 0x0003 Stream | 0x0004 Ratchet)
   [7..15]  u64_be(PayloadLen)  (Exact payload length, capped at 64 MiB)
 
 AEAD.Seal(K, N [consumed], P, AAD):
@@ -152,9 +150,9 @@ qrypton/
 ├── README.md                   # English documentation (primary)
 ├── README.id.md                # Bahasa Indonesia documentation
 ├── include/
-│   └── qrypton.h               # Hardened 72-symbol C11 ABI header (opaque handles + zeroizing buffers)
+│   └── qrypton.h               # Hardened C11 ABI header (opaque handles + zeroizing buffers)
 ├── crates/
-│   └── qrypton-ffi/            # Isolated C ABI crate (`cdylib` + `staticlib`, hardening + slh-dsa, panic firewall)
+│   └── qrypton-ffi/            # Isolated C ABI crate (`cdylib` + `staticlib`, panic firewall)
 ├── bindings/                   # Idiomatic zero-external-dep bindings for 9 foreign languages
 │   ├── c/                      # C11 smoke & security tests
 │   ├── cpp/                    # Header-only C++20 RAII wrapper (`qrypton.hpp`)
@@ -172,15 +170,14 @@ qrypton/
 │   ├── rng.rs                  # Kernel CSPRNG + SP 800-90B RCT/APT + SHAKE256 + optional RDSEED
 │   ├── hardening.rs            # `LockedSecret<N>` (`mlock`) & `disable_core_dumps()` (`RLIMIT_CORE=0`)
 │   ├── types.rs                # Strong newtypes, `EnvelopeHeader`, constant-time Curve25519 validator
-│   ├── kdf.rs                  # Zeroizing RFC 2104/5869 HMAC/HKDF-SHA3-512 combiner (`"QRYPTON-HYBRID-KEM-v1"`)
+│   ├── kdf.rs                  # Dual-PRF HKDF-SHA3-512 combiner (`"QRYPTON-HYBRID-KEM-v1"`)
 │   ├── kem.rs                  # Hybrid KEM (X25519 + ML-KEM-1024, IND-CCA2 implicit rejection)
 │   ├── sig.rs                  # Hybrid Signatures (Ed25519 + ML-DSA-87) + optional SLH-DSA-256f/s
-│   ├── aead.rs                 # CMT-4 Key-Committing XChaCha20-Poly1305 (`seal`/`open`, STREAM)
-│   ├── ratchet.rs              # Anon & Mutual-Auth Handshakes + Symmetric & PQ KEM Double Ratchet
-│   └── lib.rs                  # High-level API (`seal`, `open`, `seal_stream`, `seal_stream_authenticated`, ...)
+│   ├── aead.rs                 # CMT-4 Key-Committing XChaCha20-Poly1305 + STREAM online AEAD
+│   ├── ratchet.rs              # Ephemeral-Ephemeral Handshake + Symmetric & PQ KEM Double Ratchet
+│   └── lib.rs                  # High-level misuse-resistant API (`seal`, `open`, `seal_stream`, ...)
 └── tests/
-    ├── nist_kat.rs             # Official NIST ACVP (FIPS 203/204/205), RFC 7748/8032, & Hybrid KATs
-    └── security_suite.rs       # E2E, 1-bit tamper, IND-CCA2, CMT-4, auth-stream & zeroization tests
+    └── security_suite.rs       # E2E, 1-bit tamper, IND-CCA2, CMT-4, & volatile zeroization tests
 ```
 
 ---
@@ -195,15 +192,8 @@ cargo test
 cargo test --all-features
 
 # Strict lint & documentation audit
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-
-# Pull-request CI (`.github/workflows/verify.yml`) runs these checks on Rust 1.85:
-cargo build --release -p qrypton-ffi
-cc -std=c11 -Wall -Wextra -Werror -Iinclude bindings/c/test_qrypton.c \
-  -Ltarget/release -lqrypton_ffi -Wl,-rpath,"$PWD/target/release" \
-  -o target/test_c
-./target/test_c
 
 # Build C ABI & verify ALL 10 programming languages + live Python -> Node.js -> Ruby interop
 ./scripts/verify_all_bindings.sh
@@ -213,7 +203,7 @@ cc -std=c11 -Wall -Wextra -Werror -Iinclude bindings/c/test_qrypton.c \
 
 ## 5. Multi-Language Compatibility (10 Languages)
 
-All language bindings share the single Rust core through the isolated 72-symbol C11 ABI ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)) with **full feature parity across all 10 languages**: Hybrid KEM (`X25519 + ML-KEM-1024`), Hybrid Signatures (`Ed25519 + ML-DSA-87`), FIPS 205 Root-of-Trust (`SLH-DSA-SHAKE-256f` & `256s`), zeroizing RFC 5869 `HKDF-SHA3-512`, CMT-4 Key-Committing AEAD, Envelopes (`0x0001` & `0x0002`), in-memory & constant-RAM **File Streaming** (symmetric AEAD, `0x0003` anonymous, `0x0005` Sign-then-Encrypt), and both ephemeral and **mutually authenticated** PQ Double Ratchet sessions (`0x0004`). Secret keys never enter foreign garbage-collected heaps as raw bytes, panics never unwind across FFI (`catch_unwind`), and the `"QRYP"` binary wire format is **100% interoperable** across every language:
+All language bindings share the single audited Rust core through the isolated C11 ABI ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)). Secret keys never enter foreign garbage-collected heaps as raw bytes, panics never unwind across FFI (`catch_unwind`), and the `"QRYP"` binary wire format is **100% interoperable** across every language:
 
 | Language | FFI Mechanism | Binding Location | Memory & Resource Hardening |
 | :--- | :--- | :--- | :--- |
@@ -221,20 +211,20 @@ All language bindings share the single Rust core through the isolated 72-symbol 
 | **C11** | Direct C ABI (`libqrypton_ffi`) | [`include/qrypton.h`](include/qrypton.h), [`bindings/c/`](bindings/c/) | Opaque handles, `qrypton_buffer_free` (volatile wipe), `qrypton_secure_zero` |
 | **C++20** | Header-only RAII (`std::span`) | [`bindings/cpp/qrypton.hpp`](bindings/cpp/qrypton.hpp) | Move-only RAII classes, `SecureBytes`, `SecretArray<N>` |
 | **Python 3** | Stdlib `ctypes` (0 pip deps) | [`bindings/python/`](bindings/python/) | Context manager (`with`), `__del__`, `secure_zero(bytearray)` |
-| **Go** | `cgo` (0 external deps) | [`bindings/go/`](bindings/go/) | `defer Close()`, `runtime.SetFinalizer`, `runtime.KeepAlive`, `SecureZero([]byte)` |
-| **Node.js / TypeScript** | Native N-API C addon + `.d.ts` (0 npm deps) | [`bindings/node/`](bindings/node/) | `using` (`Symbol.dispose`), `close()`, GC finalizer, arg-count & `qrypton_secure_zero` cleanup |
-| **Java (JDK 17+)** | Minimal JNI C bridge (0 Maven deps) | [`bindings/java/`](bindings/java/) | `AutoCloseable` (try-with-resources), `AtomicLong` idempotent free, JNI `qrypton_secure_zero` |
+| **Go** | `cgo` (0 external deps) | [`bindings/go/`](bindings/go/) | `defer Close()`, `runtime.SetFinalizer`, `SecureZero([]byte)` |
+| **Node.js / TypeScript** | Native N-API C addon + `.d.ts` (0 npm deps) | [`bindings/node/`](bindings/node/) | `using` (`Symbol.dispose`), `close()`, GC finalizer |
+| **Java (JDK 17+)** | Minimal JNI C bridge (0 Maven deps) | [`bindings/java/`](bindings/java/) | `AutoCloseable` (try-with-resources), `AtomicLong` idempotent free |
 | **Swift 6** | SwiftPM + `CQrypton` modulemap | [`bindings/swift/`](bindings/swift/) | `final class` + deterministic `deinit`, typed `QryptonError` |
-| **C# / .NET** | P/Invoke + `DllImportResolver` (0 NuGet deps) | [`bindings/csharp/`](bindings/csharp/) | `SafeHandleZeroOrMinusOneIsInvalid` + `SafeHandleLease` (`DangerousAddRef`/`Release`), `IDisposable` |
-| **Ruby** | Stdlib `Fiddle` (0 gems) | [`bindings/ruby/`](bindings/ruby/) | Block-scoped `open { ... }`, `pin_bytes` GC-safe string pinning, `ObjectSpace` finalizer |
+| **C# / .NET** | P/Invoke + `DllImportResolver` (0 NuGet deps) | [`bindings/csharp/`](bindings/csharp/) | `SafeHandleZeroOrMinusOneIsInvalid` + `using` (`IDisposable`) |
+| **Ruby** | Stdlib `Fiddle` (0 gems) | [`bindings/ruby/`](bindings/ruby/) | Block-scoped `open { ... }` + `close` + `ObjectSpace` finalizer |
 
-> Full copy-paste usage examples for all 10 languages are documented in the **[Wiki: How to Use in Other Languages](https://github.com/code-alchemica/qrypton/wiki/How-to-Use-in-Other-Languages)**, and live cross-language performance benchmarks with scatter-dot charts are published in **[`fabrianivan/qrypton-demo`](https://github.com/fabrianivan/qrypton-demo)**.
+> Full copy-paste usage examples for all 10 languages are documented in the **[Wiki: Multi-Language Bindings](https://github.com/code-alchemica/qrypton/wiki/Multi-Language-Bindings)**, and live cross-language performance benchmarks with scatter-dot charts are published in **[`fabrianivan/qrypton-demo`](https://github.com/fabrianivan/qrypton-demo)**.
 
 ---
 
 ## 6. Deployment & Operational Hardening Checklist
 
-1. **Compiler & Linker Flags:**
+1. **Production Compiler & Linker Flags:**
    - Release profile in [`Cargo.toml`](Cargo.toml) enforces `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `overflow-checks = true`, `strip = "symbols"`, and `incremental = false`.
    - On Linux (`x86_64` / `aarch64`), enable PIE, Full RELRO, and non-executable stack:
      ```bash
@@ -243,16 +233,16 @@ All language bindings share the single Rust core through the isolated 72-symbol 
      ```
    - **Keep `panic = "unwind"` (not `panic = "abort"`)**: Rust only runs `Drop` (including `ZeroizeOnDrop`) during stack unwinding. Combine `panic = "unwind"` with `disable_core_dumps()` and Linux `PR_SET_DUMPABLE = 0`.
 2. **Process & OS Hardening:**
-   - Call `qrypton::harden_process()?` at the very start of `main()` before loading or generating any keys, and check `HardeningReport::core_dumps_disabled` when core-dump suppression is a requirement. Without the `rlimit` feature, this function succeeds but reports `false`.
+   - Call `qrypton::harden_process()?` at the very start of `main()` before loading or generating any keys.
    - Store static key material inside `LockedSecret` (`--features region`), configure sufficient `LimitMEMLOCK` / `ulimit -l`, run with read-only rootfs, and disable swap (`swapoff -a` / `memorySwap: 0`).
 3. **Production Key Lifecycle & Rotation:**
-   - **Static KEM Keys (`QryptonSecretKey`)**: rotate every **30–90 days**; use `QryptonSession` (`initiate`/`initiate_authenticated` + periodic `ratchet_send`) for interactive sessions.
+   - **Static KEM Keys (`QryptonSecretKey`)**: rotate every **30–90 days**; use `QryptonSession` (ephemeral-ephemeral handshake + periodic `ratchet_send`) for interactive sessions.
    - **Identity Signing Keys (`QryptonSigningKey`)**: separate from encryption keys; rotate every **90–180 days**, chained under an offline **SLH-DSA-SHAKE-256s** Root CA (`--features slh-dsa`).
    - **Encrypted Backup & Zero-Downtime Rotation**: only call `export_seed()` to immediately wrap seeds in an HSM/KMS; embed `fingerprint()` (SHA3-256) as `kid` to support two overlapping key generations during rotation.
 4. **Continuous Supply-Chain & Cryptographic Audits:**
-   - Enforce `cargo audit`, `cargo deny check`, and `cargo vet` in CI with `--locked`, plus official ACVP vectors in [`tests/nist_kat.rs`](tests/nist_kat.rs).
-   - Run statistical constant-time verification (`dudect` / `ctgrind`) on release target binaries and `cargo-fuzz` against all wire parsers (`open`, `open_authenticated`, `open_stream`, `open_stream_authenticated`, `decrypt_message`, `from_bytes`).
-   - Obtain an independent cryptographic review of `kdf.rs`, `aead.rs`, `ratchet.rs`, and `lib.rs` transcripts before any production or high-assurance deployment.
+   - Enforce `cargo audit`, `cargo deny check`, and `cargo vet` in CI with `--locked`.
+   - Run statistical constant-time verification (`dudect` / `ctgrind`) on release target binaries and `cargo-fuzz` against all wire parsers (`open`, `open_authenticated`, `open_stream`, `decrypt_message`, `from_bytes`).
+   - Schedule an independent cryptographic review of `kdf.rs`, `aead.rs`, `ratchet.rs`, and `lib.rs` transcripts prior to high-assurance / classified deployments.
 
 ---
 

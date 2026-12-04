@@ -45,10 +45,7 @@ pub use crate::hardening::{HardeningReport, disable_core_dumps, harden_process};
 pub use crate::kem::{
     QryptonEphemeralSecret, QryptonKemCiphertext, QryptonPublicKey, QryptonSecretKey,
 };
-pub use crate::ratchet::{
-    AuthenticatedHandshakeInit, AuthenticatedHandshakeResponse, HandshakeInit, HandshakeResponse,
-    PendingAuthenticatedSession, PendingSession, QryptonSession,
-};
+pub use crate::ratchet::{HandshakeInit, HandshakeResponse, PendingSession, QryptonSession};
 pub use crate::rng::QryptonRng;
 pub use crate::sig::{QryptonSignature, QryptonSigningKey, QryptonVerifyingKey};
 pub use crate::types::{
@@ -70,11 +67,6 @@ const STREAM_ENV_PREFIX_LEN: usize = 7;
 
 /// Total preamble size preceding STREAM chunks (`7 B prefix + 1600 B hybrid KEM CT`).
 pub const STREAM_ENVELOPE_PREAMBLE_LEN: usize = STREAM_ENV_PREFIX_LEN + KEM_CIPHERTEXT_LEN;
-
-/// Total preamble size preceding authenticated STREAM chunks
-/// (`7 B prefix + 1600 B hybrid KEM CT + 4691 B hybrid signature`).
-pub const AUTH_STREAM_ENVELOPE_PREAMBLE_LEN: usize =
-    STREAM_ENVELOPE_PREAMBLE_LEN + SIGNATURE_LEN;
 
 /// Encrypt and authenticate `plaintext` for `recipient` using an anonymous hybrid envelope
 /// (`CipherSuite::HybridKemAead = 0x0001`).
@@ -362,31 +354,6 @@ pub fn seal_stream<R: Read, W: Write>(
     aead::encrypt_stream(&stream_key, &stream_aad, chunk_size, rng, reader, writer)
 }
 
-/// Validate the 7-byte streaming envelope prefix (`"QRYP" || version || suite`) and check `expected_suite`.
-fn parse_stream_prefix(prefix: &[u8], expected_suite: CipherSuite) -> Result<()> {
-    if prefix.len() != STREAM_ENV_PREFIX_LEN {
-        return Err(QryptonError::InvalidLength);
-    }
-    let (magic, rest) = prefix.split_at(4);
-    if magic != QRYPTON_MAGIC {
-        return Err(QryptonError::InvalidEncoding);
-    }
-    let version = *rest.first().ok_or(QryptonError::InvalidLength)?;
-    if version != QRYPTON_VERSION {
-        return Err(QryptonError::UnsupportedVersion);
-    }
-    let suite_arr: [u8; 2] = rest
-        .get(1..3)
-        .ok_or(QryptonError::InvalidLength)?
-        .try_into()
-        .map_err(|_| QryptonError::InvalidLength)?;
-    let suite = CipherSuite::from_id(u16::from_be_bytes(suite_arr))?;
-    if suite != expected_suite {
-        return Err(QryptonError::UnsupportedSuite);
-    }
-    Ok(())
-}
-
 /// Open and authenticate a streaming hybrid envelope produced by [`seal_stream`].
 ///
 /// Rejects header/suite tampering, chunk reordering, stream truncation, and trailing bytes.
@@ -406,7 +373,23 @@ pub fn open_stream<R: Read, W: Write>(
         .map_err(|_| QryptonError::InvalidLength)?;
 
     let (prefix, kem_slice) = preamble.split_at(STREAM_ENV_PREFIX_LEN);
-    parse_stream_prefix(prefix, CipherSuite::HybridStream)?;
+    let (magic, rest) = prefix.split_at(4);
+    if magic != QRYPTON_MAGIC {
+        return Err(QryptonError::InvalidEncoding);
+    }
+    let version = *rest.first().ok_or(QryptonError::InvalidLength)?;
+    if version != QRYPTON_VERSION {
+        return Err(QryptonError::UnsupportedVersion);
+    }
+    let suite_arr: [u8; 2] = rest
+        .get(1..3)
+        .ok_or(QryptonError::InvalidLength)?
+        .try_into()
+        .map_err(|_| QryptonError::InvalidLength)?;
+    let suite = CipherSuite::from_id(u16::from_be_bytes(suite_arr))?;
+    if suite != CipherSuite::HybridStream {
+        return Err(QryptonError::UnsupportedSuite);
+    }
 
     let kem_ct = QryptonKemCiphertext::from_bytes(kem_slice)?;
     let shared = kem::decapsulate_for_suite(CipherSuite::HybridStream, recipient_sk, &kem_ct)?;
@@ -417,127 +400,6 @@ pub fn open_stream<R: Read, W: Write>(
         b"QRYPTON-STREAM-ENV-AAD-v1",
         &preamble,
         &recipient_fp,
-        aad,
-    ]);
-
-    aead::decrypt_stream(&stream_key, &stream_aad, reader, writer)
-}
-
-/// Signcrypt an arbitrarily large stream from `sender_sk` to `recipient_pk` using
-/// Hybrid KEM + Ed25519/ML-DSA-87 preamble authentication + forward-secure STREAM AEAD
-/// (`CipherSuite::HybridStreamAuthenticated = 0x0005`).
-///
-/// The sender's hybrid signature signs the preamble (`prefix || kem_ct || recipient_fp || sender_fp || aad`)
-/// before chunk 0, enabling [`open_stream_authenticated`] to perform **Verify-before-Decrypt**
-/// in $O(\text{chunk\_size})$ memory without buffering the entire stream.
-///
-/// # Errors
-/// Propagates entropy, KEM, signing, chunk-size, limit, or I/O errors.
-pub fn seal_stream_authenticated<R: Read, W: Write>(
-    sender_sk: &QryptonSigningKey,
-    recipient_pk: &QryptonPublicKey,
-    aad: &[u8],
-    chunk_size: u32,
-    rng: &mut QryptonRng,
-    reader: &mut R,
-    writer: &mut W,
-) -> Result<u64> {
-    let (kem_ct, shared) =
-        kem::encapsulate_for_suite(CipherSuite::HybridStreamAuthenticated, recipient_pk, rng)?;
-    let stream_key = shared.into_aead_key(b"QRYPTON-STREAM-AUTH-KEY-v1")?;
-    let kem_ct_bytes = kem_ct.to_bytes();
-
-    let mut prefix = [0u8; STREAM_ENV_PREFIX_LEN];
-    let (m_dst, rest) = prefix.split_at_mut(4);
-    m_dst.copy_from_slice(&QRYPTON_MAGIC);
-    let (v_dst, s_dst) = rest.split_at_mut(1);
-    v_dst.copy_from_slice(&[QRYPTON_VERSION]);
-    s_dst.copy_from_slice(&CipherSuite::HybridStreamAuthenticated.id().to_be_bytes());
-
-    let recipient_fp = recipient_pk.fingerprint();
-    let sender_fp = sender_sk.verifying_key().fingerprint();
-    let sig_transcript = kdf::sha3_512_lp(&[
-        b"QRYPTON-STREAM-AUTH-SIG-v1",
-        &prefix,
-        &kem_ct_bytes,
-        &recipient_fp,
-        sender_fp,
-        aad,
-    ]);
-    let signature = sender_sk.sign(&sig_transcript, b"qrypton-stream-auth-v1", rng)?;
-    let sig_bytes = signature.to_bytes();
-
-    let mut preamble = Vec::with_capacity(AUTH_STREAM_ENVELOPE_PREAMBLE_LEN);
-    preamble.extend_from_slice(&prefix);
-    preamble.extend_from_slice(&kem_ct_bytes);
-    preamble.extend_from_slice(&sig_bytes);
-    writer.write_all(&preamble)?;
-
-    let stream_aad = kdf::sha3_256_lp(&[
-        b"QRYPTON-STREAM-AUTH-AAD-v1",
-        &preamble,
-        &recipient_fp,
-        sender_fp,
-        aad,
-    ]);
-
-    aead::encrypt_stream(&stream_key, &stream_aad, chunk_size, rng, reader, writer)
-}
-
-/// Verify-before-Decrypt an authenticated streaming hybrid envelope produced by
-/// [`seal_stream_authenticated`].
-///
-/// Verifies `sender_vk`'s hybrid signature over the preamble *before* decapsulating
-/// `recipient_sk` or decrypting any chunk, then validates every STREAM chunk in order.
-///
-/// # Errors
-/// Propagates header, length, encoding, suite, [`QryptonError::VerificationFailed`],
-/// [`QryptonError::AuthenticationFailed`], or I/O errors.
-pub fn open_stream_authenticated<R: Read, W: Write>(
-    sender_vk: &QryptonVerifyingKey,
-    recipient_sk: &QryptonSecretKey,
-    aad: &[u8],
-    reader: &mut R,
-    writer: &mut W,
-) -> Result<u64> {
-    let mut preamble = vec![0u8; AUTH_STREAM_ENVELOPE_PREAMBLE_LEN];
-    reader
-        .read_exact(&mut preamble)
-        .map_err(|_| QryptonError::InvalidLength)?;
-
-    let (prefix, rest) = preamble.split_at(STREAM_ENV_PREFIX_LEN);
-    parse_stream_prefix(prefix, CipherSuite::HybridStreamAuthenticated)?;
-    let (kem_slice, sig_slice) = rest.split_at(KEM_CIPHERTEXT_LEN);
-
-    let recipient_fp = recipient_sk.public_key().fingerprint();
-    let sender_fp = sender_vk.fingerprint();
-
-    // 1. Verify-before-Decrypt: validate sender's hybrid signature before touching `recipient_sk`.
-    let signature = QryptonSignature::from_bytes(sig_slice)?;
-    let sig_transcript = kdf::sha3_512_lp(&[
-        b"QRYPTON-STREAM-AUTH-SIG-v1",
-        prefix,
-        kem_slice,
-        &recipient_fp,
-        sender_fp,
-        aad,
-    ]);
-    sender_vk.verify(&sig_transcript, b"qrypton-stream-auth-v1", &signature)?;
-
-    // 2. Decapsulate KEM and decrypt STREAM chunks.
-    let kem_ct = QryptonKemCiphertext::from_bytes(kem_slice)?;
-    let shared = kem::decapsulate_for_suite(
-        CipherSuite::HybridStreamAuthenticated,
-        recipient_sk,
-        &kem_ct,
-    )?;
-    let stream_key = shared.into_aead_key(b"QRYPTON-STREAM-AUTH-KEY-v1")?;
-
-    let stream_aad = kdf::sha3_256_lp(&[
-        b"QRYPTON-STREAM-AUTH-AAD-v1",
-        &preamble,
-        &recipient_fp,
-        sender_fp,
         aad,
     ]);
 

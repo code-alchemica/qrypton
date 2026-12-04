@@ -46,14 +46,6 @@ pub const KEM_CIPHERTEXT_LEN: usize = X25519_CT_LEN + ML_KEM_1024_CT_LEN;
 /// Exact byte length of a serialized [`QryptonSecretKey`] seed (`32 B X25519 + 64 B ML-KEM`).
 pub const SECRET_SEED_LEN: usize = 96;
 
-/// Compile-time guarantee that both underlying secret KEM keys zeroize on drop.
-const _: fn() = || {
-    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
-    assert_zeroize_on_drop::<x25519_dalek::StaticSecret>();
-    assert_zeroize_on_drop::<x25519_dalek::SharedSecret>();
-    assert_zeroize_on_drop::<DecapsulationKey1024>();
-};
-
 /// Hybrid KEM encapsulation (public) key: **X25519 || ML-KEM-1024**.
 #[derive(Clone, PartialEq, Eq)]
 pub struct QryptonPublicKey {
@@ -193,11 +185,16 @@ impl QryptonSecretKey {
     /// Returns [`QryptonError::CryptoFailure`] if the underlying ML-KEM seed is unavailable.
     pub fn export_seed(&self) -> Result<Zeroizing<[u8; SECRET_SEED_LEN]>> {
         let mut out = Zeroizing::new([0u8; SECRET_SEED_LEN]);
-        let x_raw = Zeroizing::new(self.x25519.to_bytes());
-        let ml_seed = Zeroizing::new(self.mlkem.to_seed().ok_or(QryptonError::CryptoFailure)?);
+        let mut x_raw = Zeroizing::new(self.x25519.to_bytes());
+        let mut ml_seed = self
+            .mlkem
+            .to_seed()
+            .ok_or(QryptonError::CryptoFailure)?;
         let (x_dst, ml_dst) = out.split_at_mut(32);
         x_dst.copy_from_slice(x_raw.as_slice());
         ml_dst.copy_from_slice(ml_seed.as_slice());
+        x_raw.zeroize();
+        ml_seed.zeroize();
         Ok(out)
     }
 

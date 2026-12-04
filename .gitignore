@@ -6,4 +6,3 @@
 /bindings/csharp/**/obj
 /bindings/python/**/__pycache__
 .DS_Store
-firebase-debug.log

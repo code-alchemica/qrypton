@@ -20,7 +20,7 @@
 use crate::error::{QryptonError, Result};
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 const DOMAIN: &[u8] = b"QRYPTON-ENTROPY-v1";
 
@@ -100,14 +100,9 @@ impl HealthTester {
 impl Drop for HealthTester {
     fn drop(&mut self) {
         self.rct_last.zeroize();
-        self.rct_count.zeroize();
         self.apt_first.zeroize();
-        self.apt_count.zeroize();
-        self.apt_index.zeroize();
     }
 }
-
-impl ZeroizeOnDrop for HealthTester {}
 
 /// Qrypton's health-tested cryptographically secure RNG.
 ///
@@ -116,14 +111,6 @@ pub struct QryptonRng {
     health: HealthTester,
     counter: u64,
 }
-
-impl Drop for QryptonRng {
-    fn drop(&mut self) {
-        self.counter.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for QryptonRng {}
 
 impl core::fmt::Debug for QryptonRng {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -183,13 +170,9 @@ impl QryptonRng {
         if hw_len != 0 {
             xof.update(hw.as_slice());
         }
-        let next_counter = self
-            .counter
-            .checked_add(1)
-            .ok_or(QryptonError::LimitExceeded)?;
         let mut reader = xof.finalize_xof();
         reader.read(out);
-        self.counter = next_counter;
+        self.counter = self.counter.wrapping_add(1);
         Ok(())
     }
 

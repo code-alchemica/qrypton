@@ -63,12 +63,12 @@ fn main() -> Result<()> {
 | **Quantum Adversary (Shor / Grover)** | CRQC memecahkan ECDLP Curve25519 dan mempercepat pencarian kunci simetris secara kuadratik ($\sqrt{2^n}$). | **Hybrid Defense-in-Depth**: X25519 + **ML-KEM-1024** (FIPS 203, Level 5), Ed25519 + **ML-DSA-87** (FIPS 204, Level 5), opsi **SLH-DSA-SHAKE-256f/256s** (FIPS 205, murni hash SHAKE256), kunci simetris & komitmen 256-bit ($\ge 128$-bit pasca-Grover). | [`src/kem.rs`](src/kem.rs), [`src/sig.rs`](src/sig.rs), [`src/kdf.rs`](src/kdf.rs), [`src/aead.rs`](src/aead.rs) |
 | **Harvest Now, Decrypt Later (HNDL)** | Perekaman ciphertext hari ini untuk didekripsi kelak via CRQC atau kebocoran *long-term key*. | Kunci ephemeral sekali pakai (`QryptonEphemeralSecret`, non-`Clone`) + `QryptonSession` dengan **Ephemeral-Ephemeral Handshake**, **per-message symmetric ratchet (PFS)**, dan **PQ KEM ratchet (PCS)**. | [`src/kem.rs`](src/kem.rs), [`src/ratchet.rs`](src/ratchet.rs) |
 | **Timing & Cache Side-Channel** | Pengukuran latensi cabang, cache Flush+Reload / Prime+Probe pada NTT, MAC, atau verifikasi tanda tangan. | Primitif *constant-time* RustCrypto/dalek; validasi kanonis Curve25519 (`< 2^{255}-19` & titik *low-order*) dan uji SP 800-90B via `subtle`; verifikasi hibrida **AND non-short-circuiting** selalu menjalankan Ed25519 dan ML-DSA-87. | [`src/types.rs`](src/types.rs), [`src/sig.rs`](src/sig.rs), [`src/aead.rs`](src/aead.rs), [`src/rng.rs`](src/rng.rs) |
-| **Nonce Reuse / Misuse** | Pemakaian ulang nonce menghancurkan keamanan Poly1305. | `QryptonNonce` **192-bit** non-`Clone`/non-`Copy` dibuat internal (`aead::seal`) atau dikonsumsi *by value* saat `aead::encrypt` + derivasi *per-nonce subkey* SHA3-256. | [`src/types.rs`](src/types.rs), [`src/aead.rs`](src/aead.rs) |
+| **Nonce Reuse / Misuse** | Pemakaian ulang nonce menghancurkan keamanan Poly1305. | `QryptonNonce` **192-bit** non-`Clone`/non-`Copy` dikonsumsi *by value* saat `aead::encrypt` + derivasi *per-nonce subkey* SHA3-256. | [`src/types.rs`](src/types.rs), [`src/aead.rs`](src/aead.rs) |
 | **Invisible Salamanders (Multi-Key AEAD)** | Satu ciphertext valid didekripsi oleh dua kunci berbeda ($K_1 \neq K_2$). | **CMT-4 Key-Committing AEAD**: tag komitmen 256-bit `SHA3-256("QRYPTON-AEAD-COMMIT-v1" \|\| LP(K) \|\| LP(N) \|\| LP(AAD))` diverifikasi *constant-time* dan diikat ke `subkey` & `bound_aad`. | [`src/aead.rs`](src/aead.rs), [`tests/security_suite.rs`](tests/security_suite.rs) |
-| **Chosen-Ciphertext (IND-CCA2) & Oracle** | Modifikasi ciphertext untuk mengekstrak kunci via perbedaan error/timing. | **FIPS 203 Implicit Rejection** pada ML-KEM-1024, urutan **Verify-then-Decrypt / Verify-before-Decapsulate** (`0x0002`, `0x0005`, authenticated handshake), serta error tunggal `AuthenticationFailed` / `VerificationFailed`. | [`src/kem.rs`](src/kem.rs), [`src/lib.rs`](src/lib.rs), [`src/error.rs`](src/error.rs) |
-| **Downgrade, Cross-Protocol & Forwarding** | Penurunan versi/suite atau penerusan amplop ke penerima lain. | Header biner tetap (`"QRYP" \|\| 0x01 \|\| suite_id`, suite `0x0001..0x0005`) tanpa negosiasi versi, diikat ke KDF combiner (`"QRYPTON-HYBRID-KEM-v1"`), AAD, dan *signature transcript* beserta *fingerprint* kunci penerima & pengirim (BUFF). | [`src/types.rs`](src/types.rs), [`src/kdf.rs`](src/kdf.rs), [`src/lib.rs`](src/lib.rs) |
-| **Stream Truncation / Reordering / Replay** | Pemotongan akhir stream, pengacakan blok, atau pemutaran ulang chunk. | **STREAM** online AEAD (`0x0003` anonim & `0x0005` Sign-then-Encrypt `seal_stream_authenticated`) dengan *per-chunk forward-secure re-keying*, nomor urut `u64`, `is_final`, `finish()` wajib, dan penolakan *trailing bytes*. | [`src/aead.rs`](src/aead.rs), [`src/lib.rs`](src/lib.rs) |
-| **Memory Dump / Swap Leakage** | Ekstraksi kunci dari core dump, pagefile/swap, atau sisa RAM pasca drop/panic. | `ZeroizeOnDrop`, RFC 2104/5869 HMAC/HKDF-SHA3-512 zeroizing (`src/kdf.rs`, `poly1305`/`sha2` `zeroize`), redaksi `Debug` (`[REDACTED]`), `LockedSecret<N>` (`mlock`), `disable_core_dumps()`, serta pinning handle/pointer FFI. | [`src/kdf.rs`](src/kdf.rs), [`src/types.rs`](src/types.rs), [`src/hardening.rs`](src/hardening.rs) |
+| **Chosen-Ciphertext (IND-CCA2) & Oracle** | Modifikasi ciphertext untuk mengekstrak kunci via perbedaan error/timing. | **FIPS 203 Implicit Rejection** pada ML-KEM-1024, urutan **Verify-then-Decrypt**, serta error tunggal `AuthenticationFailed` / `VerificationFailed`. | [`src/kem.rs`](src/kem.rs), [`src/lib.rs`](src/lib.rs), [`src/error.rs`](src/error.rs) |
+| **Downgrade, Cross-Protocol & Forwarding** | Penurunan versi/suite atau penerusan amplop ke penerima lain. | Header tetap 15-byte (`"QRYP" \|\| 0x01 \|\| suite_id \|\| payload_len`) tanpa negosiasi versi, diikat ke KDF combiner (`"QRYPTON-HYBRID-KEM-v1"`), AAD, dan *signature transcript* beserta *fingerprint* kunci penerima & pengirim (BUFF). | [`src/types.rs`](src/types.rs), [`src/kdf.rs`](src/kdf.rs), [`src/lib.rs`](src/lib.rs) |
+| **Stream Truncation / Reordering / Replay** | Pemotongan akhir stream, pengacakan blok, atau pemutaran ulang chunk. | **STREAM** online AEAD dengan *per-chunk forward-secure re-keying*, nomor urut monoton `u64`, flag `is_final` terikat ke KDF & AAD, `finish()` wajib, dan penolakan *trailing bytes*. | [`src/aead.rs`](src/aead.rs) |
+| **Memory Dump / Swap Leakage** | Ekstraksi kunci dari core dump, pagefile/swap, atau sisa RAM pasca drop/panic. | `ZeroizeOnDrop` (volatile write + fence termasuk saat panic unwind), redaksi `Debug` (`[REDACTED]`), `LockedSecret<N>` (`mlock`/`VirtualLock`), dan `disable_core_dumps()` (`RLIMIT_CORE = 0`). | [`src/types.rs`](src/types.rs), [`src/hardening.rs`](src/hardening.rs) |
 | **Entropy Failure / Weak PRNG** | Kegagalan RNG OS atau backdoor hardware RNG. | Eksklusif kernel CSPRNG via `getrandom`, uji kontinyu **NIST SP 800-90B** (RCT cutoff 8 & APT cutoff 36/512, *fail-closed latch*), ekstraktor **SHAKE256**, dan pencampuran opsional `RDSEED`. | [`src/rng.rs`](src/rng.rs) |
 
 ---
@@ -77,10 +77,10 @@ fn main() -> Result<()> {
 
 Lihat spesifikasi diagram lengkap pada [README.md (English)](README.md#2-cryptographic-protocol--key-schedule) atau [Wiki: Wire Format & Security Model](https://github.com/code-alchemica/qrypton/wiki/Wire-Format-and-Security-Model).
 
-- **Hybrid KEM (`QRYPTON-HYBRID-KEM-v1`)**: `X25519 (32 B) + ML-KEM-1024 (1568 B)` → Dual-PRF `HKDF-SHA3-512` zeroizing atas `(ss_pqc, ss_classic, transcript_hash)`.
-- **Key-Committing AEAD (`CMT-4`)**: `XChaCha20-Poly1305` (nonce 24 B) + `commit_tag` 32 B SHA3-256 + `subkey` unik per nonce (`aead::seal`/`aead::open` & STREAM).
-- **Hybrid Signatures & Auth**: `Ed25519 (64 B) + ML-DSA-87 (4627 B)` dengan verifikasi **AND non-short-circuiting**, BUFF key binding, `seal_stream_authenticated` (`0x0005`), dan mutually authenticated handshake (`initiate_authenticated`).
-- **Wire Format (`"QRYP"`)**: Suite `0x0001..0x0005` (`0x0001 Anon`, `0x0002 Signcrypted`, `0x0003 Stream`, `0x0004 Ratchet`, `0x0005 AuthStream`).
+- **Hybrid KEM (`QRYPTON-HYBRID-KEM-v1`)**: `X25519 (32 B) + ML-KEM-1024 (1568 B)` → Dual-PRF `HKDF-SHA3-512` atas `(ss_pqc, ss_classic, transcript_hash)`.
+- **Key-Committing AEAD (`CMT-4`)**: `XChaCha20-Poly1305` (nonce 24 B) + `commit_tag` 32 B SHA3-256 + `subkey` unik per nonce.
+- **Hybrid Signatures**: `Ed25519 (64 B) + ML-DSA-87 (4627 B)` dengan verifikasi **AND non-short-circuiting** dan BUFF key binding.
+- **Wire Header (`"QRYP"`)**: 15 byte deterministik (`0x51 0x52 0x59 0x50` | `0x01` | `SuiteID 2B BE` | `PayloadLen 8B BE`).
 
 ---
 
@@ -93,8 +93,8 @@ cargo test
 # Build & test seluruh fitur (SLH-DSA Root of Trust, mlock, RLIMIT_CORE=0, x86_64 RDSEED)
 cargo test --all-features
 
-# Audit lint, NIST ACVP KAT (`tests/nist_kat.rs`), & dokumentasi ketat
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+# Audit lint & dokumentasi ketat
+cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 # Verifikasi seluruh 10 bahasa + live cross-language interop (Python -> Node.js -> Ruby)
@@ -105,7 +105,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 ## 4. Kompatibilitas Multi-Bahasa (10 Bahasa Pemrograman)
 
-Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi 72-simbol ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)) dengan **paritas fitur penuh di semua 10 bahasa**: Hybrid KEM (`X25519 + ML-KEM-1024`), Hybrid Signatures (`Ed25519 + ML-DSA-87`), FIPS 205 Root-of-Trust (`SLH-DSA-SHAKE-256f` & `256s`), `HKDF-SHA3-512` zeroizing, CMT-4 Key-Committing AEAD, Amplop (`0x0001` & `0x0002`), **File Streaming RAM konstan** (AEAD simetris, `0x0003` anonim, `0x0005` Sign-then-Encrypt), serta sesi PQ Double Ratchet ephemeral maupun **mutually authenticated** (`0x0004`):
+Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)):
 
 | Bahasa | Mekanisme FFI | Lokasi Binding | Proteksi Memori & Resource |
 | :--- | :--- | :--- | :--- |
@@ -113,12 +113,12 @@ Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi 72-si
 | **C11** | C ABI langsung (`libqrypton_ffi`) | [`include/qrypton.h`](include/qrypton.h), [`bindings/c/`](bindings/c/) | Opaque handles, `qrypton_buffer_free` (volatile wipe), `qrypton_secure_zero` |
 | **C++20** | Header-only RAII (`std::span`) | [`bindings/cpp/qrypton.hpp`](bindings/cpp/qrypton.hpp) | Move-only RAII classes, `SecureBytes`, `SecretArray<N>` |
 | **Python 3** | Stdlib `ctypes` (0 dependensi pip) | [`bindings/python/`](bindings/python/) | Context manager (`with`), `__del__`, `secure_zero(bytearray)` |
-| **Go** | `cgo` (0 dependensi eksternal) | [`bindings/go/`](bindings/go/) | `defer Close()`, `runtime.SetFinalizer`, `runtime.KeepAlive`, `SecureZero([]byte)` |
-| **Node.js / TypeScript** | Native N-API C addon + `.d.ts` (0 npm) | [`bindings/node/`](bindings/node/) | `using` (`Symbol.dispose`), `close()`, GC finalizer, validasi arg & `qrypton_secure_zero` |
-| **Java (JDK 17+)** | Minimal JNI C bridge (0 Maven) | [`bindings/java/`](bindings/java/) | `AutoCloseable` (try-with-resources), `AtomicLong` idempotent free, JNI `qrypton_secure_zero` |
+| **Go** | `cgo` (0 dependensi eksternal) | [`bindings/go/`](bindings/go/) | `defer Close()`, `runtime.SetFinalizer`, `SecureZero([]byte)` |
+| **Node.js / TypeScript** | Native N-API C addon + `.d.ts` (0 npm) | [`bindings/node/`](bindings/node/) | `using` (`Symbol.dispose`), `close()`, GC finalizer |
+| **Java (JDK 17+)** | Minimal JNI C bridge (0 Maven) | [`bindings/java/`](bindings/java/) | `AutoCloseable` (try-with-resources), `AtomicLong` idempotent free |
 | **Swift 6** | SwiftPM + `CQrypton` modulemap | [`bindings/swift/`](bindings/swift/) | `final class` + `deinit` deterministik, typed `QryptonError` |
-| **C# / .NET** | P/Invoke + `DllImportResolver` (0 NuGet) | [`bindings/csharp/`](bindings/csharp/) | `SafeHandleZeroOrMinusOneIsInvalid` + `SafeHandleLease` (`DangerousAddRef`/`Release`), `IDisposable` |
-| **Ruby** | Stdlib `Fiddle` (0 gems) | [`bindings/ruby/`](bindings/ruby/) | Block-scoped `open { ... }`, `pin_bytes` pin memori GC-safe, `ObjectSpace` finalizer |
+| **C# / .NET** | P/Invoke + `DllImportResolver` (0 NuGet) | [`bindings/csharp/`](bindings/csharp/) | `SafeHandleZeroOrMinusOneIsInvalid` + `using` (`IDisposable`) |
+| **Ruby** | Stdlib `Fiddle` (0 gems) | [`bindings/ruby/`](bindings/ruby/) | Block-scoped `open { ... }` + `close` + `ObjectSpace` finalizer |
 
 ---
 
@@ -126,8 +126,8 @@ Seluruh binding berbagi satu inti Rust teraudit melalui ABI C11 terisolasi 72-si
 
 1. **Compiler & Linker Flags:** Gunakan profil release (`lto = "fat"`, `overflow-checks = true`, `strip = "symbols"`), aktifkan PIE + Full RELRO (`-Wl,-z,relro,-z,now,-z,noexecstack`) di Linux, dan pertahankan `panic = "unwind"` agar `ZeroizeOnDrop` berjalan saat panic unwind.
 2. **Hardening Proses & OS:** Panggil `qrypton::harden_process()?` di awal `main()`, gunakan `LockedSecret` (`--features region`), set `PR_SET_DUMPABLE = 0`, dan nonaktifkan swap.
-3. **Rotasi Kunci:** Rotasi static KEM key setiap **30–90 hari** (pakai `QryptonSession::initiate` / `initiate_authenticated` untuk sesi), pisahkan signing key (rotasi **90–180 hari**) di bawah Root CA offline **SLH-DSA-SHAKE-256s**, dan pakai `fingerprint()` sebagai `kid`.
-4. **Audit Berkelanjutan:** Jalankan `cargo audit`, `cargo deny`, `cargo vet`, vektor ACVP `tests/nist_kat.rs`, *dudect*/*ctgrind*, dan `cargo-fuzz` pada seluruh parser wire sebelum rilis produksi.
+3. **Rotasi Kunci:** Rotasi static KEM key setiap **30–90 hari** (pakai `QryptonSession` untuk sesi), pisahkan signing key (rotasi **90–180 hari**) di bawah Root CA offline **SLH-DSA-SHAKE-256s**, dan pakai `fingerprint()` sebagai `kid`.
+4. **Audit Berkelanjutan:** Jalankan `cargo audit`, `cargo deny`, `cargo vet`, *dudect*/*ctgrind*, dan `cargo-fuzz` pada seluruh parser wire sebelum rilis produksi.
 
 ---
 
