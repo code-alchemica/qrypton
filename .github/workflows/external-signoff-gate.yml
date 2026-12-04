@@ -1,0 +1,77 @@
+name: Qrypton External Web Sign-Off Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  statuses: write
+  pull-requests: write
+
+jobs:
+  require-external-signoff:
+    name: Post Pending External Web Sign-Off Status
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set qrypton/external-web-signoff commit status to pending & post portal link
+        uses: actions/github-script@v7
+        env:
+          PORTAL_URL: ${{ vars.QRYPTON_SIGNOFF_WEB_URL || 'http://127.0.0.1:8787' }}
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const headSha = pr.head.sha;
+            const prNumber = pr.number;
+            const portalBase = (process.env.PORTAL_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
+            const signUrl = `${portalBase}/pr/${prNumber}?sha=${headSha}`;
+
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: headSha,
+              state: 'pending',
+              context: 'qrypton/external-web-signoff',
+              description: 'Awaiting Qrypton Post-Quantum collaborator sign-off on external web',
+              target_url: signUrl,
+            });
+
+            const marker = '<!-- qrypton-external-signoff-gate -->';
+            const body = [
+              marker,
+              '### Qrypton External Web Sign-Off Required',
+              '',
+              'This Pull Request targets protected branch `main` (Ruleset `#28723086`) and **cannot be merged** until an authorized collaborator signs commit `' + headSha + '` on the external Qrypton Sign-Off Web Portal.',
+              '',
+              '| Requirement | Value |',
+              '| :--- | :--- |',
+              '| **Required Status Check** | `qrypton/external-web-signoff` (`pending`) |',
+              '| **Commit SHA Bound** | `' + headSha + '` |',
+              '| **Signature Algorithm** | Qrypton Hybrid Signature (`Ed25519 + FIPS 204 ML-DSA-87`) |',
+              '| **External Sign-Off Portal** | [Open PR #' + prNumber + ' on External Web Portal](' + signUrl + ') |',
+              '',
+              '> Configure your deployed portal URL in **Repository Settings -> Secrets and variables -> Actions -> Variables -> `QRYPTON_SIGNOFF_WEB_URL`**.',
+              '> Pushing any new commit changes `head_sha` and automatically re-locks merge until re-signed.',
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 50,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body,
+              });
+            }
