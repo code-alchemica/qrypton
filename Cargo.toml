@@ -1,0 +1,93 @@
+[workspace]
+members = [".", "crates/qrypton-ffi"]
+resolver = "3"
+
+[package]
+name = "qrypton"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Zero-trust hybrid post-quantum cryptography: X25519+ML-KEM-1024, Ed25519+ML-DSA-87, SLH-DSA, key-committing XChaCha20-Poly1305"
+license = "Apache-2.0 OR MIT"
+readme = "README.md"
+keywords = ["post-quantum", "ml-kem", "ml-dsa", "hybrid", "cryptography"]
+categories = ["cryptography"]
+
+# ---------------------------------------------------------------------------
+# All cryptographic dependencies are pinned to exact versions (`=x.y.z`).
+# Upgrades MUST be deliberate, reviewed, and accompanied by `cargo audit`,
+# `cargo vet`, and a full re-run of the security test suite.
+# ---------------------------------------------------------------------------
+[dependencies]
+# AEAD: XChaCha20-Poly1305 (192-bit nonce). `zeroize` wipes cipher state on drop.
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+# Ed25519 (RFC 8032). No serde, no batch, no pkcs8 surface.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+# X25519 (RFC 7748). `static_secrets` lets us build secrets from our own audited CSPRNG output.
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["precomputed-tables", "zeroize", "static_secrets"] }
+# Kernel CSPRNG (getrandom(2) / getentropy / BCryptGenRandom / SecRandomCopyBytes).
+getrandom = { version = "=0.4.3", default-features = false }
+hkdf = { version = "=0.13.0", default-features = false }
+sha3 = { version = "=0.12.0", default-features = false, features = ["zeroize"] }
+shake = { version = "=0.1.0", default-features = false, features = ["zeroize"] }
+# FIPS 204 ML-DSA. `rand_core` for hedged (randomized) signing with our CSPRNG.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+# FIPS 203 ML-KEM. `hazmat` exposes encapsulate_deterministic so randomness comes from Qrypton's
+# health-tested CSPRNG instead of an unchecked RNG.
+ml-kem = { version = "=0.3.4", default-features = false, features = ["alloc", "zeroize", "hazmat"] }
+rand_core = { version = "=0.10.1", default-features = false }
+subtle = { version = "=2.6.1", default-features = false, features = ["std"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+# Optional hardening / long-term root of trust.
+# Note: `slh-dsa 0.2.0` requires its default `pkcs8/alloc` feature to compile.
+slh-dsa = { version = "=0.2.0", optional = true, features = ["zeroize"] }
+region = { version = "=4.0.2", optional = true }
+rlimit = { version = "=0.12.0", optional = true }
+
+[features]
+default = []
+# FIPS 205 SLH-DSA-SHAKE-256f / 256s root-of-trust signatures.
+slh-dsa = ["dep:slh-dsa"]
+# mlock(2)/VirtualLock-backed secret buffers.
+region = ["dep:region"]
+# Disable core dumps (RLIMIT_CORE = 0) at process level.
+rlimit = ["dep:rlimit"]
+# Mix x86_64 RDSEED output into the entropy extractor (never used alone).
+hw-rng = []
+# Convenience bundle for servers.
+hardening = ["region", "rlimit", "hw-rng"]
+
+[dev-dependencies]
+hex = "=0.4.3"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "warn"
+
+# Test/dev builds: optimise dependencies so ML-DSA / SLH-DSA tests run in seconds,
+# while keeping Qrypton itself debuggable with overflow checks.
+[profile.dev]
+overflow-checks = true
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+overflow-checks = true
+debug = false
+strip = "symbols"
+incremental = false

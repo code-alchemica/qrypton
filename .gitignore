@@ -1,0 +1,8 @@
+/target
+/bindings/node/build
+/bindings/java/build
+/bindings/swift/.build
+/bindings/csharp/**/bin
+/bindings/csharp/**/obj
+/bindings/python/**/__pycache__
+.DS_Store

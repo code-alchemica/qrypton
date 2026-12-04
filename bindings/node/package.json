@@ -1,0 +1,12 @@
+{
+  "name": "qrypton",
+  "version": "0.1.0",
+  "description": "Zero-Trust Post-Quantum Cryptography bindings for Node.js & TypeScript (X25519+ML-KEM-1024, Ed25519+ML-DSA-87, Key-Committing AEAD, PQ Double Ratchet)",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "license": "Apache-2.0 OR MIT",
+  "scripts": {
+    "test": "node test/test.mjs"
+  }
+}

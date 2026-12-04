@@ -1,0 +1,27 @@
+[package]
+name = "qrypton-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Hardened C ABI bindings for the Qrypton Zero-Trust Post-Quantum Cryptography library"
+license = "Apache-2.0 OR MIT"
+
+[lib]
+name = "qrypton_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+qrypton = { path = "../..", features = ["hardening"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"

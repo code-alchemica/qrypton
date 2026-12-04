@@ -1,0 +1,387 @@
+/**
+ * @file qrypton.h
+ * @brief Hardened C11 ABI for the Qrypton Zero-Trust Post-Quantum Cryptography library.
+ *
+ * Security invariants:
+ *  - Secret keys, RNG handles, and ratchet sessions are opaque pointers whose memory
+ *    resides solely inside Rust and is deterministically zeroized on `qrypton_*_free()`.
+ *  - Every API function catches Rust panics internally; panics never unwind across FFI.
+ *  - Plaintext buffers returned in `QryptonBuffer` carry `is_secret = 1` and are
+ *    deterministically zeroized before deallocation in `qrypton_buffer_free()`.
+ *  - All functions validate NULL pointers and exact wire lengths strictly.
+ *
+ * Wire format compatibility:
+ *  Every language binding (C, C++20, Python, Go, Node.js/TypeScript, Java, Swift, C#, Ruby)
+ *  delegates to this exact ABI and shares 100% identical `"QRYP"` wire formats.
+ */
+
+#ifndef QRYPTON_H
+#define QRYPTON_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* -------------------------------------------------------------------------
+ * Exact Wire & Key Sizes (bytes)
+ * ------------------------------------------------------------------------- */
+
+/** Hybrid KEM public key: X25519 (32 B) || ML-KEM-1024 (1568 B). */
+#define QRYPTON_KEM_PUBLIC_KEY_LEN 1600u
+/** Hybrid KEM ciphertext: X25519 ephemeral pk (32 B) || ML-KEM-1024 ct (1568 B). */
+#define QRYPTON_KEM_CIPHERTEXT_LEN 1600u
+/** Hybrid KEM secret backup seed: X25519 (32 B) || ML-KEM-1024 (64 B). */
+#define QRYPTON_KEM_SECRET_SEED_LEN 96u
+/** Combined hybrid KEM shared secret (256-bit). */
+#define QRYPTON_SHARED_SECRET_LEN 32u
+
+/** Hybrid verifying key: Ed25519 (32 B) || ML-DSA-87 (2592 B). */
+#define QRYPTON_SIG_VERIFYING_KEY_LEN 2624u
+/** Hybrid signature: Ed25519 (64 B) || ML-DSA-87 (4627 B). */
+#define QRYPTON_SIG_SIGNATURE_LEN 4691u
+/** Hybrid signing secret backup seed: Ed25519 (32 B) || ML-DSA-87 (32 B). */
+#define QRYPTON_SIG_SECRET_SEED_LEN 64u
+
+/** Key-committing AEAD symmetric key (256-bit). */
+#define QRYPTON_AEAD_KEY_LEN 32u
+/** Domain-separated SHA3-256 public key fingerprint. */
+#define QRYPTON_FINGERPRINT_LEN 32u
+/** Transcript-bound session identifier. */
+#define QRYPTON_SESSION_ID_LEN 32u
+
+/** PQ Double Ratchet HandshakeInit wire length (1600 + 1600). */
+#define QRYPTON_HANDSHAKE_INIT_LEN 3200u
+/** PQ Double Ratchet HandshakeResponse wire length (1600 + 1600). */
+#define QRYPTON_HANDSHAKE_RESPONSE_LEN 3200u
+
+/* -------------------------------------------------------------------------
+ * Status Codes (Opaque, Zero-Leakage)
+ * ------------------------------------------------------------------------- */
+
+typedef int32_t QryptonStatus;
+
+#define QRYPTON_OK                         0
+#define QRYPTON_ERR_INVALID_LENGTH         1
+#define QRYPTON_ERR_INVALID_ENCODING       2
+#define QRYPTON_ERR_UNSUPPORTED_VERSION    3
+#define QRYPTON_ERR_UNSUPPORTED_SUITE      4
+#define QRYPTON_ERR_AUTHENTICATION_FAILED  5
+#define QRYPTON_ERR_VERIFICATION_FAILED    6
+#define QRYPTON_ERR_INVALID_KEY_AGREEMENT  7
+#define QRYPTON_ERR_ENTROPY_FAILURE        8
+#define QRYPTON_ERR_CONTEXT_TOO_LONG       9
+#define QRYPTON_ERR_LIMIT_EXCEEDED         10
+#define QRYPTON_ERR_INVALID_STATE          11
+#define QRYPTON_ERR_CRYPTO_FAILURE         12
+#define QRYPTON_ERR_HARDENING_UNAVAILABLE  13
+#define QRYPTON_ERR_IO                     14
+#define QRYPTON_ERR_NULL_POINTER           15
+#define QRYPTON_ERR_INTERNAL               99
+
+/* -------------------------------------------------------------------------
+ * Opaque Secret Handles & Owned Buffer
+ * ------------------------------------------------------------------------- */
+
+typedef struct QryptonRngHandle QryptonRngHandle;
+typedef struct QryptonKemSecretKeyHandle QryptonKemSecretKeyHandle;
+typedef struct QryptonSigningKeyHandle QryptonSigningKeyHandle;
+typedef struct QryptonAeadKeyHandle QryptonAeadKeyHandle;
+typedef struct QryptonPendingSessionHandle QryptonPendingSessionHandle;
+typedef struct QryptonSessionHandle QryptonSessionHandle;
+
+/**
+ * Heap buffer owned by Rust. Always release via `qrypton_buffer_free(&buf)`.
+ * When `is_secret != 0`, `qrypton_buffer_free` deterministically zeroizes all bytes
+ * via volatile writes prior to freeing memory.
+ */
+typedef struct QryptonBuffer {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+    uint8_t is_secret;
+} QryptonBuffer;
+
+/* -------------------------------------------------------------------------
+ * Runtime, Hardening & Buffer Lifecycle
+ * ------------------------------------------------------------------------- */
+
+/** Return NUL-terminated static semantic version string (e.g. "0.1.0"). */
+const char *qrypton_version(void);
+
+/** Return NUL-terminated static, log-safe message for a QryptonStatus code. */
+const char *qrypton_status_message(QryptonStatus status);
+
+/** Disable OS core dumps (RLIMIT_CORE = 0) when supported. */
+QryptonStatus qrypton_harden_process(void);
+
+/** Deterministically wipe `len` bytes at `ptr` using volatile writes. Safe on NULL/0. */
+void qrypton_secure_zero(uint8_t *ptr, size_t len);
+
+/** Zeroize (if secret) and free a QryptonBuffer. Idempotent and safe on NULL/empty. */
+void qrypton_buffer_free(QryptonBuffer *buf);
+
+/* -------------------------------------------------------------------------
+ * CSPRNG (Kernel Entropy + SP 800-90B Health Tests + SHAKE256)
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_rng_new(QryptonRngHandle **out_rng);
+QryptonStatus qrypton_rng_fill(QryptonRngHandle *rng, uint8_t *out_buf, size_t len);
+void qrypton_rng_free(QryptonRngHandle *rng);
+
+/* -------------------------------------------------------------------------
+ * Hybrid KEM: X25519 + ML-KEM-1024 (FIPS 203)
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_kem_keypair_generate(
+    QryptonRngHandle *rng,
+    QryptonKemSecretKeyHandle **out_sk,
+    uint8_t out_pk[QRYPTON_KEM_PUBLIC_KEY_LEN]
+);
+
+QryptonStatus qrypton_kem_secret_from_seed(
+    const uint8_t seed[QRYPTON_KEM_SECRET_SEED_LEN],
+    QryptonKemSecretKeyHandle **out_sk,
+    uint8_t out_pk[QRYPTON_KEM_PUBLIC_KEY_LEN]
+);
+
+QryptonStatus qrypton_kem_secret_export_seed(
+    const QryptonKemSecretKeyHandle *sk,
+    uint8_t out_seed[QRYPTON_KEM_SECRET_SEED_LEN]
+);
+
+QryptonStatus qrypton_kem_public_key_export(
+    const QryptonKemSecretKeyHandle *sk,
+    uint8_t out_pk[QRYPTON_KEM_PUBLIC_KEY_LEN]
+);
+
+QryptonStatus qrypton_kem_public_key_fingerprint(
+    const uint8_t pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    uint8_t out_fp[QRYPTON_FINGERPRINT_LEN]
+);
+
+QryptonStatus qrypton_kem_encapsulate(
+    const uint8_t recipient_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    QryptonRngHandle *rng,
+    uint8_t out_ct[QRYPTON_KEM_CIPHERTEXT_LEN],
+    uint8_t out_shared_secret[QRYPTON_SHARED_SECRET_LEN]
+);
+
+QryptonStatus qrypton_kem_decapsulate(
+    const QryptonKemSecretKeyHandle *sk,
+    const uint8_t ct[QRYPTON_KEM_CIPHERTEXT_LEN],
+    uint8_t out_shared_secret[QRYPTON_SHARED_SECRET_LEN]
+);
+
+void qrypton_kem_secret_free(QryptonKemSecretKeyHandle *sk);
+
+/* -------------------------------------------------------------------------
+ * Hybrid Digital Signatures: Ed25519 + ML-DSA-87 (FIPS 204)
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_sig_keypair_generate(
+    QryptonRngHandle *rng,
+    QryptonSigningKeyHandle **out_sk,
+    uint8_t out_vk[QRYPTON_SIG_VERIFYING_KEY_LEN]
+);
+
+QryptonStatus qrypton_sig_secret_from_seed(
+    const uint8_t seed[QRYPTON_SIG_SECRET_SEED_LEN],
+    QryptonSigningKeyHandle **out_sk,
+    uint8_t out_vk[QRYPTON_SIG_VERIFYING_KEY_LEN]
+);
+
+QryptonStatus qrypton_sig_secret_export_seed(
+    const QryptonSigningKeyHandle *sk,
+    uint8_t out_seed[QRYPTON_SIG_SECRET_SEED_LEN]
+);
+
+QryptonStatus qrypton_sig_verifying_key_export(
+    const QryptonSigningKeyHandle *sk,
+    uint8_t out_vk[QRYPTON_SIG_VERIFYING_KEY_LEN]
+);
+
+QryptonStatus qrypton_sig_sign(
+    const QryptonSigningKeyHandle *sk,
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    QryptonRngHandle *rng,
+    uint8_t out_sig[QRYPTON_SIG_SIGNATURE_LEN]
+);
+
+QryptonStatus qrypton_sig_verify(
+    const uint8_t vk[QRYPTON_SIG_VERIFYING_KEY_LEN],
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    const uint8_t sig[QRYPTON_SIG_SIGNATURE_LEN]
+);
+
+void qrypton_sig_secret_free(QryptonSigningKeyHandle *sk);
+
+/* -------------------------------------------------------------------------
+ * Key-Committing AEAD: XChaCha20-Poly1305 + 256-bit SHA3-256 CMT-4
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_aead_key_generate(
+    QryptonRngHandle *rng,
+    QryptonAeadKeyHandle **out_key
+);
+
+QryptonStatus qrypton_aead_key_from_bytes(
+    const uint8_t key_bytes[QRYPTON_AEAD_KEY_LEN],
+    QryptonAeadKeyHandle **out_key
+);
+
+/** Encrypt with a freshly generated single-use 192-bit nonce (misuse-resistant). */
+QryptonStatus qrypton_aead_encrypt(
+    const QryptonAeadKeyHandle *key,
+    QryptonRngHandle *rng,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_ciphertext
+);
+
+/** Decrypt into a zeroizing QryptonBuffer (`is_secret = 1`). */
+QryptonStatus qrypton_aead_decrypt(
+    const QryptonAeadKeyHandle *key,
+    const uint8_t *ciphertext,
+    size_t ciphertext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_plaintext
+);
+
+void qrypton_aead_key_free(QryptonAeadKeyHandle *key);
+
+/* -------------------------------------------------------------------------
+ * High-Level Qrypton Envelopes (Suite 0x0001 Anon & Suite 0x0002 Signcrypted)
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_seal(
+    const uint8_t recipient_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonRngHandle *rng,
+    QryptonBuffer *out_envelope
+);
+
+QryptonStatus qrypton_open(
+    const QryptonKemSecretKeyHandle *recipient_sk,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_plaintext
+);
+
+QryptonStatus qrypton_seal_authenticated(
+    const QryptonSigningKeyHandle *sender_sk,
+    const uint8_t recipient_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonRngHandle *rng,
+    QryptonBuffer *out_envelope
+);
+
+QryptonStatus qrypton_open_authenticated(
+    const uint8_t sender_vk[QRYPTON_SIG_VERIFYING_KEY_LEN],
+    const QryptonKemSecretKeyHandle *recipient_sk,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_plaintext
+);
+
+/* -------------------------------------------------------------------------
+ * PQ Double Ratchet Session (Ephemeral-Ephemeral Handshake + PFS + PCS)
+ * ------------------------------------------------------------------------- */
+
+QryptonStatus qrypton_session_initiate(
+    const uint8_t responder_pk[QRYPTON_KEM_PUBLIC_KEY_LEN],
+    const uint8_t *context,
+    size_t context_len,
+    QryptonRngHandle *rng,
+    QryptonPendingSessionHandle **out_pending,
+    uint8_t out_init[QRYPTON_HANDSHAKE_INIT_LEN]
+);
+
+QryptonStatus qrypton_session_respond(
+    const QryptonKemSecretKeyHandle *responder_sk,
+    const uint8_t init[QRYPTON_HANDSHAKE_INIT_LEN],
+    const uint8_t *context,
+    size_t context_len,
+    QryptonRngHandle *rng,
+    QryptonSessionHandle **out_session,
+    uint8_t out_response[QRYPTON_HANDSHAKE_RESPONSE_LEN]
+);
+
+/**
+ * Consume `*pending_ptr` (setting it to NULL immediately to enforce single-use)
+ * and finish the initiator handshake.
+ */
+QryptonStatus qrypton_session_pending_finish(
+    QryptonPendingSessionHandle **pending_ptr,
+    const uint8_t response[QRYPTON_HANDSHAKE_RESPONSE_LEN],
+    QryptonSessionHandle **out_session
+);
+
+void qrypton_session_pending_free(QryptonPendingSessionHandle *pending);
+
+QryptonStatus qrypton_session_id(
+    const QryptonSessionHandle *session,
+    uint8_t out_session_id[QRYPTON_SESSION_ID_LEN]
+);
+
+QryptonStatus qrypton_session_epoch(
+    const QryptonSessionHandle *session,
+    uint64_t *out_epoch
+);
+
+QryptonStatus qrypton_session_encrypt(
+    QryptonSessionHandle *session,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_wire
+);
+
+QryptonStatus qrypton_session_ratchet_send(
+    QryptonSessionHandle *session,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonRngHandle *rng,
+    QryptonBuffer *out_wire
+);
+
+QryptonStatus qrypton_session_decrypt(
+    QryptonSessionHandle *session,
+    const uint8_t *wire,
+    size_t wire_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    QryptonBuffer *out_plaintext
+);
+
+void qrypton_session_free(QryptonSessionHandle *session);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* QRYPTON_H */

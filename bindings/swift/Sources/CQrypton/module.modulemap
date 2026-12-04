@@ -1,0 +1,5 @@
+module CQrypton {
+    header "../../../../include/qrypton.h"
+    link "qrypton_ffi"
+    export *
+}

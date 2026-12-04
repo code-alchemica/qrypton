@@ -1,0 +1,11 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qrypton"
+version = "0.1.0"
+description = "Zero-Trust Post-Quantum Cryptography bindings for Python (X25519+ML-KEM-1024, Ed25519+ML-DSA-87, Key-Committing AEAD, PQ Double Ratchet)"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0 OR MIT" }
+dependencies = []
