@@ -1,55 +1,113 @@
-# Qrypton — Zero-Trust Post-Quantum Cryptography Library
+<div align="center">
 
-**Qrypton** adalah library kriptografi **Hybrid Post-Quantum** siap produksi berbasis Rust (`edition = "2024"`, `#![forbid(unsafe_code)]` pada build default) yang menggabungkan primitif klasik teruji dengan standar final **NIST PQC (FIPS 203, FIPS 204, FIPS 205)** serta lapisan AEAD tahan *Invisible Salamanders* (*CMT-4 Key-Committing XChaCha20-Poly1305*) dan *Forward-Secure STREAM + PQ Double Ratchet*.
+# Qrypton
+
+**Zero-Trust Hybrid Post-Quantum Cryptography Library**
+
+[![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.0)
+[![Rust](https://img.shields.io/badge/rust-edition%202024%20%7C%20forbid(unsafe__code)-orange)](src/lib.rs)
+[![NIST PQC](https://img.shields.io/badge/NIST%20PQC-FIPS%20203%20%7C%20204%20%7C%20205-brightgreen)](README.md#1-threat-model--security-guarantees-matrix)
+[![Languages](https://img.shields.io/badge/bindings-10%20languages-purple)](README.md#5-multi-language-compatibility-10-languages)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-lightgrey)](Cargo.toml)
+
+**Language:** **English** | [Bahasa Indonesia](README.id.md)  
+**Docs & Resources:** [GitHub Wiki (How-To Guides)](https://github.com/code-alchemica/qrypton/wiki) · [Benchmarks, Charts & Live Examples (`qrypton-demo`)](https://github.com/fabrianivan/qrypton-demo) · [Releases](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.0)
+
+</div>
 
 ---
 
-## 1. Qrypton Threat Model & Security Guarantees Matrix
+**Qrypton** is a production-grade, memory-safe **Hybrid Post-Quantum Cryptography** library written in Rust (`edition = "2024"`, `#![forbid(unsafe_code)]` on default builds). It combines battle-tested classical primitives with final **NIST Post-Quantum Cryptography standards (FIPS 203, FIPS 204, FIPS 205)**, a **CMT-4 Key-Committing AEAD** (*XChaCha20-Poly1305* hardened against *Invisible Salamanders*), **forward-secure STREAM online encryption**, a **Post-Quantum Double Ratchet (`QryptonSession`)**, and hardened **C11 ABI bindings for 10 programming languages**.
 
-| Vektor Ancaman | Model Adversary | Mitigasi Spesifik di Qrypton | Modul & Bukti Implementasi |
+> **Defense-in-Depth Rule:** Qrypton never relies on a single cryptographic hardness assumption. Confidentiality and authenticity remain intact as long as *either* the classical algorithm *or* the NIST PQC algorithm remains unbroken.
+
+---
+
+## Quick Start
+
+### Rust (`Cargo.toml`)
+
+```toml
+[dependencies]
+qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.0" }
+# Optional features: "slh-dsa" (FIPS 205 root-of-trust), "hardening" (mlock + RLIMIT_CORE=0 + x86_64 RDSEED)
+```
+
+```rust
+use qrypton::{QryptonRng, Result, harden_process, kem, open_authenticated, seal_authenticated, sig};
+
+fn main() -> Result<()> {
+    harden_process()?; // Disables core dumps when built with `--features rlimit` / `hardening`
+    let mut rng = QryptonRng::new()?; // Kernel CSPRNG + NIST SP 800-90B RCT/APT health tests
+
+    let (bob_sk, bob_pk) = kem::generate_keypair(&mut rng)?;       // X25519 + ML-KEM-1024
+    let (alice_sk, alice_vk) = sig::generate_keypair(&mut rng)?;   // Ed25519 + ML-DSA-87
+
+    let aad = b"tenant=prod;v1";
+    let envelope = seal_authenticated(&alice_sk, &bob_pk, b"zero-trust secret", aad, &mut rng)?;
+    let plaintext = open_authenticated(&alice_vk, &bob_sk, &envelope, aad)?; // Verify-then-Decrypt
+
+    assert_eq!(plaintext.as_slice(), b"zero-trust secret");
+    Ok(()) // `bob_sk`, `alice_sk`, and `plaintext` are deterministically zeroized on Drop
+}
+```
+
+> For complete copy-paste guides in **Rust, C11, C++20, Python 3, Go, Node.js/TypeScript, Java, Swift 6, C#/.NET, and Ruby**, see the **[Qrypton GitHub Wiki](https://github.com/code-alchemica/qrypton/wiki)** or the **[`fabrianivan/qrypton-demo`](https://github.com/fabrianivan/qrypton-demo)** showcase repository (with live benchmarks, scatter charts, and 12-vector red-team simulations).
+
+---
+
+## 1. Threat Model & Security Guarantees Matrix
+
+| Threat Vector | Adversary Model | Specific Mitigation in Qrypton | Module |
 | :--- | :--- | :--- | :--- |
-| **Quantum Adversary (Shor / Grover)** | Komputer kuantum skala kriptografis (CRQC) memecahkan ECDLP pada Curve25519 dan mempercepat pencarian kunci simetris ($\sqrt{2^n}$). | **Hybrid Defense-in-Depth**: X25519 + **ML-KEM-1024** (NIST Level 5, setara AES-256), Ed25519 + **ML-DSA-87** (NIST Level 5), opsi **SLH-DSA-SHAKE-256f/256s** (murni berbasis hash SHAKE256 tanpa asumsi lattice/EC), kunci simetris & komitmen **256-bit** (SHA3-256 / SHA3-512 / XChaCha20-Poly1305) memberi $\ge 128$-bit keamanan pasca-Grover. | `src/kem.rs`, `src/sig.rs`, `src/kdf.rs`, `src/aead.rs` |
-| **Harvest Now, Decrypt Later (HNDL)** | Adversary merekam seluruh lalu lintas terenkripsi saat ini untuk didekripsi kelak saat CRQC tersedia atau *long-term private key* bocor. | Setiap enkapsulasi menggunakan kunci *ephemeral* sekali pakai (`QryptonEphemeralSecret`, non-`Clone`). Sesi jangka panjang (`QryptonSession`) menjalankan handshake *Ephemeral-Ephemeral* + **per-message symmetric ratchet** (PFS) + **PQ KEM ratchet** (PCS) yang menghapus kunci lama secara deterministik. | `src/kem.rs`, `src/ratchet.rs` |
-| **Timing & Cache Side-Channel** | Pengukuran latensi cabang, cache Flush+Reload / Prime+Probe pada polinomial NTT, perbandingan MAC, atau verifikasi tanda tangan. | Primitif RustCrypto/dalek *constant-time*; perbandingan tag komitmen, pemilihan *implicit rejection*, validasi kanonis Curve25519 (`< 2^255-19` & titik *low-order*), uji kesehatan SP 800-90B memakai `subtle`; verifikasi hibrida **AND non-short-circuiting** selalu mengeksekusi Ed25519 dan ML-DSA-87 sebelum menggabungkan `Choice`. | `src/types.rs`, `src/sig.rs`, `src/aead.rs`, `src/rng.rs` |
-| **Nonce Reuse / Nonce Misuse** | Penggunaan ulang nonce pada kunci yang sama (menghancurkan kerahasiaan/integritas Poly1305). | `QryptonNonce` berukuran **192-bit** (XChaCha20), **non-`Clone` & non-`Copy`**, dikonsumsi *by value* saat `aead::encrypt` (dicegah di waktu kompilasi oleh borrow checker), plus derivasi *per-nonce subkey* via SHA3-256 sehingga root key tidak pernah langsung menyentuh Poly1305. | `src/types.rs`, `src/aead.rs` |
-| **Invisible Salamanders (Multi-Key AEAD)** | Pengirim jahat membentuk satu *ciphertext* yang didekripsi valid oleh dua kunci berbeda ($K_1 \neq K_2$). | Skema **CMT-4 Key-Committing AEAD**: `commit_tag = SHA3-256("QRYPTON-AEAD-COMMIT-v1" || LP(K) || LP(N) || LP(AAD))` (256-bit) diverifikasi *constant-time* sekaligus diikat ke `subkey` dan `bound_aad`. | `src/aead.rs`, `tests/security_suite.rs` |
-| **Chosen-Ciphertext (IND-CCA2) & Oracle** | Penyerang memodifikasi *ciphertext* untuk mengekstrak bit kunci rahasia via perbedaan error/timing. | **FIPS 203 Implicit Rejection** pada ML-KEM-1024 (kunci pseudorandom deterministik dari seed `z` dan `ct`), **Verify-then-Decrypt** pada amplop terotentikasi, serta penggabungan seluruh kegagalan dekripsi/komitmen menjadi satu error generik `QryptonError::AuthenticationFailed`. | `src/kem.rs`, `src/lib.rs`, `src/error.rs` |
-| **Downgrade & Cross-Protocol Attack** | Penyerang menurunkan versi protokol, mengganti Cipher Suite ID, atau meneruskan amplop ke penerima lain (*Surreptitious Forwarding*). | Header biner tetap 15-byte (`"QRYP" || 0x01 || suite_id || payload_len`) tanpa negosiasi versi, diikat eksplisit ke KDF combiner (`"QRYPTON-HYBRID-KEM-v1"`), AAD, dan *signature transcript* bersama *fingerprint* kunci publik penerima & pengirim (BUFF). | `src/types.rs`, `src/kdf.rs`, `src/lib.rs` |
-| **Stream Truncation / Reordering / Replay** | Penyerang memotong akhir stream, menukar urutan blok, atau memutar ulang chunk lama. | Konstruksi **STREAM** dengan *per-chunk forward-secure re-keying*, nomor urut monoton `u64`, flag `is_final` terikat ke KDF & AAD, `StreamDecryptor::finish()` wajib melihat blok akhir terotentikasi, serta penolakan *trailing bytes*. | `src/aead.rs` |
-| **Memory Dump / Cold Boot / Swap Leakage** | Ekstraksi kunci rahasia dari core dump, pagefile/swap, atau sisa heap/stack pasca *drop* / *panic*. | Seluruh tipe rahasia mengimplementasikan `ZeroizeOnDrop` (volatile write + memory fence, termasuk saat panic unwinding), sensor `Debug` (`[REDACTED]`), fitur opsional `LockedSecret<N>` (`mlock`/`VirtualLock`, hapus memori sebelum unlock), dan `disable_core_dumps()` (`RLIMIT_CORE = 0`). | `src/types.rs`, `src/hardening.rs`, `tests/security_suite.rs` |
-| **Entropy Failure / Weak PRNG** | Kegagalan RNG OS, state RNG macet, atau backdoor hardware RNG. | Eksklusif kernel CSPRNG via `getrandom`, uji kesehatan kontinyu **NIST SP 800-90B** (RCT cutoff 8 & APT cutoff 36/512 *constant-time*, *fail-closed latch*), ekstraktor **SHAKE256**, dan pencampuran opsional `RDSEED` (`hw-rng`) yang tidak pernah dipercaya sendiri. | `src/rng.rs` |
-| **Parsing / DoS / Panic Crashes** | Input jaringan berbahaya memicu integer overflow, OOM, atau panic crash. | `#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]`, `overflow-checks = true` di profil release, validasi panjang eksak tanpa *trailing bytes*, batas keras `MAX_ENVELOPE_PAYLOAD = 64 MiB`. | `Cargo.toml`, seluruh `src/*.rs` |
+| **Quantum Adversary (Shor / Grover)** | Cryptographically Relevant Quantum Computer (CRQC) breaks Curve25519 ECDLP and achieves $\sqrt{2^n}$ symmetric search speedup. | **Hybrid Defense-in-Depth**: X25519 + **ML-KEM-1024** (FIPS 203, NIST Level 5), Ed25519 + **ML-DSA-87** (FIPS 204, NIST Level 5), optional **SLH-DSA-SHAKE-256f/256s** (FIPS 205, pure SHAKE256 hash-based), 256-bit symmetric keys & commitment tags ($\ge 128$-bit post-Grover security). | [`src/kem.rs`](src/kem.rs), [`src/sig.rs`](src/sig.rs), [`src/kdf.rs`](src/kdf.rs), [`src/aead.rs`](src/aead.rs) |
+| **Harvest Now, Decrypt Later (HNDL)** | Adversary records encrypted traffic today to decrypt later via CRQC or long-term key compromise. | Single-use ephemeral encapsulation (`QryptonEphemeralSecret`, non-`Clone`, consumed by value) plus `QryptonSession` implementing **Ephemeral-Ephemeral Hybrid Handshake**, **per-message symmetric ratcheting (PFS)**, and **PQ KEM ratcheting (PCS)** with immediate key zeroization. | [`src/kem.rs`](src/kem.rs), [`src/ratchet.rs`](src/ratchet.rs) |
+| **Timing & Cache Side-Channel** | Branch timing, Flush+Reload / Prime+Probe cache attacks on NTT polynomials, MAC checks, or signature verification. | Constant-time RustCrypto/dalek primitives; constant-time commitment checks, Curve25519 canonical (`< 2^{255}-19` & low-order) validation, and SP 800-90B tests via `subtle`; **non-short-circuiting AND** hybrid signature verification unconditionally executes both Ed25519 and ML-DSA-87 before combining `Choice`. | [`src/types.rs`](src/types.rs), [`src/sig.rs`](src/sig.rs), [`src/aead.rs`](src/aead.rs), [`src/rng.rs`](src/rng.rs) |
+| **Nonce Reuse / Misuse** | Reusing a nonce under the same key breaks Poly1305 authenticity and stream confidentiality. | **192-bit extended nonces** (`QryptonNonce`, non-`Clone`, non-`Copy`) consumed *by value* on `aead::encrypt` (compile-time reuse prevention) plus per-nonce SHA3-256 subkey derivation so the root key never directly touches Poly1305. | [`src/types.rs`](src/types.rs), [`src/aead.rs`](src/aead.rs) |
+| **Invisible Salamanders (Multi-Key AEAD)** | Malicious sender crafts a single ciphertext that decrypts validly under two distinct keys ($K_1 \neq K_2$). | **CMT-4 Key-Committing AEAD**: 256-bit `commit_tag = SHA3-256("QRYPTON-AEAD-COMMIT-v1" \|\| LP(K) \|\| LP(N) \|\| LP(AAD))` verified in constant time and bound into both `subkey` and `bound_aad`. | [`src/aead.rs`](src/aead.rs), [`tests/security_suite.rs`](tests/security_suite.rs) |
+| **Chosen-Ciphertext (IND-CCA2) & Oracles** | Attacker mutates ciphertexts to probe secret key bits via error or timing differences. | **FIPS 203 Implicit Rejection** in ML-KEM-1024 (deterministic pseudorandom key from seed `z` and `ct`), **Verify-then-Decrypt** on signcrypted envelopes, and opaque collapsed errors (`AuthenticationFailed` / `VerificationFailed`). | [`src/kem.rs`](src/kem.rs), [`src/lib.rs`](src/lib.rs), [`src/error.rs`](src/error.rs) |
+| **Downgrade, Cross-Protocol & Forwarding** | Attacker downgrades protocol version/suite or forwards a signed envelope to a different recipient. | Fixed 15-byte binary header (`"QRYP" \|\| 0x01 \|\| suite_id \|\| payload_len`) with zero version negotiation, bound into the KDF combiner (`"QRYPTON-HYBRID-KEM-v1"`), AAD, and signature transcript alongside sender & recipient public key fingerprints (BUFF). | [`src/types.rs`](src/types.rs), [`src/kdf.rs`](src/kdf.rs), [`src/lib.rs`](src/lib.rs) |
+| **Stream Truncation / Reordering / Replay** | Attacker truncates stream tail, swaps chunk order, or replays earlier blocks. | **STREAM** online AEAD with forward-secure per-chunk key ratcheting, monotonic `u64` chunk index, `is_final` flag bound into KDF & AAD, mandatory `StreamDecryptor::finish()` check, and strict trailing-byte rejection. | [`src/aead.rs`](src/aead.rs) |
+| **Memory Dump / Swap Leakage** | Secret extraction from core dumps, swap/pagefile, or leftover heap/stack frames after drop or panic. | Deterministic `ZeroizeOnDrop` (volatile writes + compiler fences, active across panic unwinds), redacted `Debug` (`[REDACTED]`), optional `LockedSecret<N>` (`mlock`/`VirtualLock`, wipes before unlock), and `disable_core_dumps()` (`RLIMIT_CORE = 0`). | [`src/types.rs`](src/types.rs), [`src/hardening.rs`](src/hardening.rs) |
+| **Entropy Failure / Weak PRNG** | Kernel RNG fault, stuck entropy source, or compromised hardware RNG. | Exclusively OS kernel CSPRNG via `getrandom`, continuous **NIST SP 800-90B** RCT (`C = 8`) & APT (`C = 36 / 512`) health checks with fail-closed latch, **SHAKE256** extraction, and optional `RDSEED` mixing (`hw-rng`, never trusted standalone). | [`src/rng.rs`](src/rng.rs) |
+| **Parsing Vulnerabilities / DoS Panics** | Malicious wire input triggers integer overflow, OOM allocation, or panic crash. | `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]`, `overflow-checks = true` in release profile, exact length checks rejecting trailing bytes, and `MAX_ENVELOPE_PAYLOAD = 64 MiB`. | [`Cargo.toml`](Cargo.toml), all `src/*.rs` |
 
 ---
 
 ## 2. Cryptographic Protocol & Key Schedule
 
-### A. Hybrid KEM Key Generation & Encapsulation (`QRYPTON-HYBRID-KEM-v1`)
+### A. Hybrid KEM Key Generation & Dual-PRF Combiner (`QRYPTON-HYBRID-KEM-v1`)
+
+$$\mathrm{LP}(x) = \mathrm{u64\_be}(|x|) \parallel x$$
 
 ```text
 KeyGen(QryptonRng):
-  seed_96 <- QryptonRng(96 B) = (sk_x25519: 32 B || seed_mlkem: 64 B)
-  pk_x    <- X25519_Base(sk_x25519)            // validated < 2^255-19, non-low-order
+  seed_96        <- QryptonRng(96 B) = sk_x25519 (32 B) || seed_mlkem (64 B)
+  pk_x           <- X25519_Base(sk_x25519)            // validated < 2^255-19, non-low-order
   (dk_ml, ek_ml) <- ML-KEM-1024.KeyGen(seed_mlkem)
-  PK = pk_x (32 B) || ek_ml (1568 B)           // 1600 B exact
+  PK             = pk_x (32 B) || ek_ml (1568 B)      // 1600 B exact
 
 Encaps(PK, suite, QryptonRng):
-  (eph_x, coin_ml) <- QryptonEphemeralSecret::generate(QryptonRng)  // single-use (moved)
-  ct_x    <- X25519_Base(eph_x)
-  ss_x    <- X25519(eph_x, pk_x)               // assert contributory (non-zero)
-  (ct_ml, ss_ml) <- ML-KEM-1024.Encaps(ek_ml, coin_ml)
-  TH      <- SHA3-512("QRYPTON-HYBRID-KEM-v1/transcript" || u16_be(suite)
-                      || LP(pk_x) || LP(ek_ml) || LP(ct_x) || LP(ct_ml))
-  PRK     <- HKDF-Extract_SHA3-512(salt = "QRYPTON-HYBRID-KEM-v1",
-                                   IKM  = LP(ss_ml) || LP(ss_x) || LP(TH))
-  SS      <- HKDF-Expand_SHA3-512(PRK, "QRYPTON-HYBRID-KEM-v1/shared-secret" || u16_be(suite), 32)
-  CT_KEM  = ct_x (32 B) || ct_ml (1568 B)      // 1600 B exact
+  (eph_x, coin)  <- QryptonEphemeralSecret::generate() // single-use; consumed by value
+  ct_x           <- X25519_Base(eph_x)
+  ss_x           <- X25519(eph_x, pk_x)               // assert contributory != 0
+  (ct_ml, ss_ml) <- ML-KEM-1024.Encaps(ek_ml, coin)
+  TH             <- SHA3-512("QRYPTON-HYBRID-KEM-v1/transcript" || u16_be(suite)
+                             || LP(pk_x) || LP(ek_ml) || LP(ct_x) || LP(ct_ml))
+  PRK            <- HKDF-Extract_SHA3-512(salt = "QRYPTON-HYBRID-KEM-v1",
+                                          IKM  = LP(ss_ml) || LP(ss_x) || LP(TH))
+  SS             <- HKDF-Expand_SHA3-512(PRK, "QRYPTON-HYBRID-KEM-v1/shared-secret" || u16_be(suite), 32)
+  CT_KEM         = ct_x (32 B) || ct_ml (1568 B)      // 1600 B exact
 ```
 
 ### B. Key-Committing AEAD (`CMT-4`) & Authenticated Envelope (`0x0002`)
 
 ```text
-Header (15 B):  "QRYP" (4 B) || 0x01 (1 B) || SuiteID (2 B BE) || PayloadLen (8 B BE)
+EnvelopeHeader (15 B):
+  [0..4]   0x51 0x52 0x59 0x50 ("QRYP")
+  [4]      0x01                (Protocol Version)
+  [5..7]   u16_be(SuiteID)     (0x0001 Anon | 0x0002 Signcrypted | 0x0003 Stream | 0x0004 Ratchet)
+  [7..15]  u64_be(PayloadLen)  (Exact payload length, capped at 64 MiB)
 
 AEAD.Seal(K, N [consumed], P, AAD):
   commit_tag <- SHA3-256("QRYPTON-AEAD-COMMIT-v1" || LP(K) || LP(N) || LP(AAD))
@@ -72,102 +130,120 @@ Signcrypted Envelope (Verify-then-Decrypt):
 
 ```text
 HybridSig.Verify(VK, M, ctx, Sig):
-  d_ed   <- SHA3-512("QRYPTON-HYBRID-SIG-v1/ed25519" || LP(fp(VK)) || LP(ctx) || LP(M))
-  d_ml   <- SHA3-512("QRYPTON-HYBRID-SIG-v1/mldsa87" || LP(fp(VK)) || LP(ctx) || LP(M))
-  ok_ed  <- Choice(Ed25519.VerifyStrict(VK.ed, d_ed, Sig.ed))
-  ok_ml  <- Choice(ML-DSA-87.Verify(VK.ml, d_ml, "QRYPTON-HYBRID-SIG-v1", Sig.ml))
-  if bool(ok_ed & ok_ml) == true -> Ok(()) else Err(VerificationFailed)
+  d_ed  <- SHA3-512("QRYPTON-HYBRID-SIG-v1/ed25519" || LP(fp(VK)) || LP(ctx) || LP(M))
+  d_ml  <- SHA3-512("QRYPTON-HYBRID-SIG-v1/mldsa87" || LP(fp(VK)) || LP(ctx) || LP(M))
+  ok_ed <- Choice(Ed25519.VerifyStrict(VK.ed, d_ed, Sig.ed))
+  ok_ml <- Choice(ML-DSA-87.Verify(VK.ml, d_ml, "QRYPTON-HYBRID-SIG-v1", Sig.ml))
+  return if bool(ok_ed & ok_ml) { Ok(()) } else { Err(VerificationFailed) }
 ```
 
 ---
 
-## 3. Struktur Proyek & Penggunaan
+## 3. Repository Structure
 
 ```text
 qrypton/
-├── Cargo.toml               # Dependensi exact-pinned, strict lints, release hardening
-├── Cargo.lock               # Lockfile deterministik
-├── README.md                # Arsitektur, Threat Model, & Hardening Checklist
+├── Cargo.toml                  # Exact-pinned dependencies, strict lints, release hardening
+├── Cargo.lock                  # Deterministic lockfile
+├── README.md                   # English documentation (primary)
+├── README.id.md                # Bahasa Indonesia documentation
+├── include/
+│   └── qrypton.h               # Hardened C11 ABI header (opaque handles + zeroizing buffers)
+├── crates/
+│   └── qrypton-ffi/            # Isolated C ABI crate (`cdylib` + `staticlib`, panic firewall)
+├── bindings/                   # Idiomatic zero-external-dep bindings for 9 foreign languages
+│   ├── c/                      # C11 smoke & security tests
+│   ├── cpp/                    # Header-only C++20 RAII wrapper (`qrypton.hpp`)
+│   ├── python/                 # Python 3 stdlib `ctypes` package
+│   ├── go/                     # Go `cgo` module
+│   ├── node/                   # Node.js native N-API addon + TypeScript `.d.ts`
+│   ├── java/                   # Java JNI bridge + `AutoCloseable` API
+│   ├── swift/                  # SwiftPM package + `CQrypton` modulemap
+│   ├── csharp/                 # C# / .NET 10 P/Invoke + `SafeHandle`
+│   └── ruby/                   # Ruby stdlib `Fiddle` binding
+├── scripts/
+│   └── verify_all_bindings.sh  # Builds, tests all 10 languages, & runs live cross-lang interop
 ├── src/
-│   ├── error.rs             # QryptonError (zero-leakage opaque errors)
-│   ├── rng.rs               # Kernel CSPRNG + SP 800-90B RCT/APT + SHAKE256 + opsional RDSEED
-│   ├── hardening.rs         # LockedSecret (mlock) & disable_core_dumps (RLIMIT_CORE=0)
-│   ├── types.rs             # Strong newtypes, EnvelopeHeader, validasi kanonis Curve25519
-│   ├── kdf.rs               # Dual-PRF HKDF-SHA3-512 combiner ("QRYPTON-HYBRID-KEM-v1")
-│   ├── kem.rs               # Hybrid KEM (X25519 + ML-KEM-1024, IND-CCA2 implicit rejection)
-│   ├── sig.rs               # Hybrid Signatures (Ed25519 + ML-DSA-87) + optional SLH-DSA-256f/s
-│   ├── aead.rs              # Key-Committing XChaCha20-Poly1305 + STREAM chunked encryption
-│   ├── ratchet.rs           # Ephemeral-Ephemeral Handshake + Symmetric & PQ KEM Double Ratchet
-│   └── lib.rs               # High-level misuse-resistant API (seal/open, signcrypt, stream)
+│   ├── error.rs                # Opaque, zero-leakage `QryptonError`
+│   ├── rng.rs                  # Kernel CSPRNG + SP 800-90B RCT/APT + SHAKE256 + optional RDSEED
+│   ├── hardening.rs            # `LockedSecret<N>` (`mlock`) & `disable_core_dumps()` (`RLIMIT_CORE=0`)
+│   ├── types.rs                # Strong newtypes, `EnvelopeHeader`, constant-time Curve25519 validator
+│   ├── kdf.rs                  # Dual-PRF HKDF-SHA3-512 combiner (`"QRYPTON-HYBRID-KEM-v1"`)
+│   ├── kem.rs                  # Hybrid KEM (X25519 + ML-KEM-1024, IND-CCA2 implicit rejection)
+│   ├── sig.rs                  # Hybrid Signatures (Ed25519 + ML-DSA-87) + optional SLH-DSA-256f/s
+│   ├── aead.rs                 # CMT-4 Key-Committing XChaCha20-Poly1305 + STREAM online AEAD
+│   ├── ratchet.rs              # Ephemeral-Ephemeral Handshake + Symmetric & PQ KEM Double Ratchet
+│   └── lib.rs                  # High-level misuse-resistant API (`seal`, `open`, `seal_stream`, ...)
 └── tests/
-    └── security_suite.rs    # E2E, 1-bit tamper, IND-CCA2, CMT-4, & memory zeroization tests
-```
-
-### Build & Verifikasi
-
-```bash
-# Build & test default (zero unsafe code, dijamin oleh #![forbid(unsafe_code)])
-cargo test
-
-# Build & test seluruh fitur (SLH-DSA Root of Trust, mlock, RLIMIT_CORE=0, x86_64 RDSEED)
-cargo test --all-features
-
-# Audit lint ketat
-cargo clippy --all-targets --all-features -- -D warnings
-
-# Verifikasi dokumentasi tanpa broken links
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+    └── security_suite.rs       # E2E, 1-bit tamper, IND-CCA2, CMT-4, & volatile zeroization tests
 ```
 
 ---
 
-## 4. Multi-Language Compatibility (10 Bahasa Pemrograman)
-
-Seluruh binding bahasa pemrograman berbagi satu inti Rust teraudit melalui ABI C11 terisolasi ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)) sehingga core crate `qrypton` tetap `#![forbid(unsafe_code)]`, seluruh kunci rahasia disimpan sebagai *opaque handle* di memori Rust (`ZeroizeOnDrop`), panic tidak pernah melintasi batas FFI (`catch_unwind`), dan format biner `"QRYP"` 100% interoperabel antar bahasa:
-
-| Bahasa | Mekanisme FFI | Lokasi Binding | Proteksi Memori & Resource |
-| :--- | :--- | :--- | :--- |
-| **Rust** | Native crate (`#![forbid(unsafe_code)]`) | `src/` | `ZeroizeOnDrop`, move-only `QryptonNonce` & `QryptonEphemeralSecret` |
-| **C11** | C ABI langsung (`libqrypton_ffi`) | `include/qrypton.h`, `bindings/c/` | Opaque handles, `qrypton_buffer_free` (volatile wipe), `qrypton_secure_zero` |
-| **C++20** | Header-only RAII (`std::span`) | `bindings/cpp/qrypton.hpp` | Move-only RAII classes, `SecureBytes`, `SecretArray<N>` |
-| **Python 3** | Stdlib `ctypes` (0 dependensi pip) | `bindings/python/qrypton/` | Context manager (`with`), `__del__`, `secure_zero(bytearray)` |
-| **Go** | `cgo` (0 dependensi eksternal) | `bindings/go/qrypton.go` | `defer Close()`, `runtime.SetFinalizer`, `SecureZero([]byte)` |
-| **Node.js / TypeScript** | Native N-API C addon + `.d.ts` (0 npm) | `bindings/node/` | `using` (`Symbol.dispose`), `close()`, GC finalizer |
-| **Java (JDK 17+)** | Minimal JNI C bridge (0 Maven) | `bindings/java/` | `AutoCloseable` (try-with-resources), `AtomicLong` idempotent free |
-| **Swift 6** | SwiftPM + `CQrypton` modulemap | `bindings/swift/` | `final class` + `deinit` deterministik, typed `QryptonError` |
-| **C# / .NET** | P/Invoke + `DllImportResolver` (0 NuGet) | `bindings/csharp/` | `SafeHandleZeroOrMinusOneIsInvalid` + `using` (`IDisposable`) |
-| **Ruby** | Stdlib `Fiddle` (0 gems) | `bindings/ruby/lib/qrypton.rb` | Block-scoped `open { ... }` + `close` + `ObjectSpace` finalizer |
-
-### Menjalankan Seluruh Pengujian 10 Bahasa + Cross-Language Interop
+## 4. Build & Verification
 
 ```bash
+# Default build & test (zero unsafe code, enforced by #![forbid(unsafe_code)])
+cargo test
+
+# Full feature matrix (SLH-DSA Root of Trust, mlock, RLIMIT_CORE=0, x86_64 RDSEED)
+cargo test --all-features
+
+# Strict lint & documentation audit
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+# Build C ABI & verify ALL 10 programming languages + live Python -> Node.js -> Ruby interop
 ./scripts/verify_all_bindings.sh
 ```
 
 ---
 
-## 5. Deployment & Operational Hardening Checklist
+## 5. Multi-Language Compatibility (10 Languages)
 
-1. **Compiler & Linker Flags (Produksi):**
-   - Gunakan profil release dengan `overflow-checks = true`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `incremental = false` (sudah aktif di `Cargo.toml`).
-   - Pada Linux/x86_64 & aarch64, aktifkan PIE, Full RELRO, stack clash protection, dan panic abort/unwind sesuai kebijakan zeroization:
+All language bindings share the single audited Rust core through the isolated C11 ABI ([`crates/qrypton-ffi`](crates/qrypton-ffi/src/lib.rs) + [`include/qrypton.h`](include/qrypton.h)). Secret keys never enter foreign garbage-collected heaps as raw bytes, panics never unwind across FFI (`catch_unwind`), and the `"QRYP"` binary wire format is **100% interoperable** across every language:
+
+| Language | FFI Mechanism | Binding Location | Memory & Resource Hardening |
+| :--- | :--- | :--- | :--- |
+| **Rust** | Native crate (`#![forbid(unsafe_code)]`) | [`src/`](src/) | `ZeroizeOnDrop`, move-only `QryptonNonce` & `QryptonEphemeralSecret` |
+| **C11** | Direct C ABI (`libqrypton_ffi`) | [`include/qrypton.h`](include/qrypton.h), [`bindings/c/`](bindings/c/) | Opaque handles, `qrypton_buffer_free` (volatile wipe), `qrypton_secure_zero` |
+| **C++20** | Header-only RAII (`std::span`) | [`bindings/cpp/qrypton.hpp`](bindings/cpp/qrypton.hpp) | Move-only RAII classes, `SecureBytes`, `SecretArray<N>` |
+| **Python 3** | Stdlib `ctypes` (0 pip deps) | [`bindings/python/`](bindings/python/) | Context manager (`with`), `__del__`, `secure_zero(bytearray)` |
+| **Go** | `cgo` (0 external deps) | [`bindings/go/`](bindings/go/) | `defer Close()`, `runtime.SetFinalizer`, `SecureZero([]byte)` |
+| **Node.js / TypeScript** | Native N-API C addon + `.d.ts` (0 npm deps) | [`bindings/node/`](bindings/node/) | `using` (`Symbol.dispose`), `close()`, GC finalizer |
+| **Java (JDK 17+)** | Minimal JNI C bridge (0 Maven deps) | [`bindings/java/`](bindings/java/) | `AutoCloseable` (try-with-resources), `AtomicLong` idempotent free |
+| **Swift 6** | SwiftPM + `CQrypton` modulemap | [`bindings/swift/`](bindings/swift/) | `final class` + deterministic `deinit`, typed `QryptonError` |
+| **C# / .NET** | P/Invoke + `DllImportResolver` (0 NuGet deps) | [`bindings/csharp/`](bindings/csharp/) | `SafeHandleZeroOrMinusOneIsInvalid` + `using` (`IDisposable`) |
+| **Ruby** | Stdlib `Fiddle` (0 gems) | [`bindings/ruby/`](bindings/ruby/) | Block-scoped `open { ... }` + `close` + `ObjectSpace` finalizer |
+
+> Full copy-paste usage examples for all 10 languages are documented in the **[Wiki: Multi-Language Bindings](https://github.com/code-alchemica/qrypton/wiki/Multi-Language-Bindings)**, and live cross-language performance benchmarks with scatter-dot charts are published in **[`fabrianivan/qrypton-demo`](https://github.com/fabrianivan/qrypton-demo)**.
+
+---
+
+## 6. Deployment & Operational Hardening Checklist
+
+1. **Production Compiler & Linker Flags:**
+   - Release profile in [`Cargo.toml`](Cargo.toml) enforces `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `overflow-checks = true`, `strip = "symbols"`, and `incremental = false`.
+   - On Linux (`x86_64` / `aarch64`), enable PIE, Full RELRO, and non-executable stack:
      ```bash
      RUSTFLAGS="-C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now -C link-arg=-Wl,-z,noexecstack" \
        cargo build --release --locked --features "hardening,slh-dsa"
      ```
-   - **Penting terkait `panic = "abort"` vs `panic = "unwind"`:** Rust hanya menjalankan `Drop` (termasuk `ZeroizeOnDrop`) pada `panic = "unwind"`. Pertahankan `panic = "unwind"` di layanan server dan pasang `disable_core_dumps()` + `PR_SET_DUMPABLE=0` agar *crash* tetap men-zeroize stack frame tanpa menulis core dump.
-   - Jangan aktifkan flag optimasi agresif yang mematahkan *constant-time* (seperti `-C target-cpu=native` tanpa pengujian ulang *dudect*/*valgrind-ct* pada target binary final).
-2. **Hardening Level Proses & OS:**
-   - Panggil `qrypton::harden_process()?` di baris pertama `main()` sebelum memuat/membuat kunci.
-   - Simpan kunci statis di dalam `LockedSecret` (`--features region`) dan pastikan `ulimit -l` / `LimitMEMLOCK` pada systemd unit mencukupi.
-   - Di Linux produksi, tambahkan `prctl(PR_SET_DUMPABLE, 0)` (memblokir `ptrace` non-root dan `/proc/pid/mem`), jalankan di container *read-only rootfs* dengan swap dinonaktifkan (`swapoff -a` / `memorySwap: 0`).
-3. **Manajemen & Rotasi Kunci Produksi:**
-   - **Static KEM Keys (`QryptonSecretKey`)**: rotasi minimal setiap **30–90 hari**; selalu gunakan `QryptonSession` (handshake ephemeral-ephemeral + PQ KEM ratchet setiap $N$ pesan atau interval waktu) agar kunci statis hanya dipakai untuk autentikasi sesi.
-   - **Identity Signing Keys (`QryptonSigningKey`)**: pisahkan kunci signing dari kunci enkripsi; rotasi setiap **90–180 hari** dengan rantai kepercayaan ditandatangani oleh **SLH-DSA-SHAKE-256s** offline Root CA (`--features slh-dsa`).
-   - **Encrypted-at-Rest Backup**: hanya ekspor seed (`export_seed()`) untuk langsung dibungkus oleh HSM / KMS (mis. envelope wrapping dengan KEK terisolasi); jangan pernah menulis seed mentah ke disk atau log.
-   - **Zero-Downtime Key Rotation**: sertakan `fingerprint()` (SHA3-256) sebagai Key ID (`kid`) di metadata aplikasi sehingga verifikator/dekriptor dapat mendukung masa transisi (*overlap window*) 2 generasi kunci secara aman.
-4. **Rekomendasi Audit Eksternal & Verifikasi Berkelanjutan:**
-   - **Supply Chain**: jalankan `cargo audit`, `cargo deny check`, dan `cargo vet` di setiap CI pipeline dengan `--locked`.
-   - **Constant-Time Verification**: jalankan uji statistik timing (*dudect* / *ctgrind* / *Timberwolf*) pada binary rilis target (x86_64 & ARM64) untuk memverifikasi LLVM tidak memperkenalkan cabang pada kode dekapsulasi, pembandingan tag, atau kombiner.
-   - **Fuzzing**: jalankan `cargo-fuzz` (libFuzzer) pada seluruh parser wire (`open`, `open_authenticated`, `open_stream`, `QryptonPublicKey::from_bytes`, `QryptonVerifyingKey::from_bytes`, `QryptonSession::decrypt_message`) untuk mengonfirmasi 0 panic / 0 OOM.
-   - **Audit Kriptografi Independen**: jadwalkan review formal terhadap spesifikasi protokol Qrypton (terutama `kdf.rs`, `aead.rs`, `ratchet.rs`, dan transkrip `lib.rs`) oleh firma audit kriptografi independen (Trail of Bits, NCC Group, Quarkslab, atau Cure53) sebelum pemakaian pada data klasifikasi tinggi.
+   - **Keep `panic = "unwind"` (not `panic = "abort"`)**: Rust only runs `Drop` (including `ZeroizeOnDrop`) during stack unwinding. Combine `panic = "unwind"` with `disable_core_dumps()` and Linux `PR_SET_DUMPABLE = 0`.
+2. **Process & OS Hardening:**
+   - Call `qrypton::harden_process()?` at the very start of `main()` before loading or generating any keys.
+   - Store static key material inside `LockedSecret` (`--features region`), configure sufficient `LimitMEMLOCK` / `ulimit -l`, run with read-only rootfs, and disable swap (`swapoff -a` / `memorySwap: 0`).
+3. **Production Key Lifecycle & Rotation:**
+   - **Static KEM Keys (`QryptonSecretKey`)**: rotate every **30–90 days**; use `QryptonSession` (ephemeral-ephemeral handshake + periodic `ratchet_send`) for interactive sessions.
+   - **Identity Signing Keys (`QryptonSigningKey`)**: separate from encryption keys; rotate every **90–180 days**, chained under an offline **SLH-DSA-SHAKE-256s** Root CA (`--features slh-dsa`).
+   - **Encrypted Backup & Zero-Downtime Rotation**: only call `export_seed()` to immediately wrap seeds in an HSM/KMS; embed `fingerprint()` (SHA3-256) as `kid` to support two overlapping key generations during rotation.
+4. **Continuous Supply-Chain & Cryptographic Audits:**
+   - Enforce `cargo audit`, `cargo deny check`, and `cargo vet` in CI with `--locked`.
+   - Run statistical constant-time verification (`dudect` / `ctgrind`) on release target binaries and `cargo-fuzz` against all wire parsers (`open`, `open_authenticated`, `open_stream`, `decrypt_message`, `from_bytes`).
+   - Schedule an independent cryptographic review of `kdf.rs`, `aead.rs`, `ratchet.rs`, and `lib.rs` transcripts prior to high-assurance / classified deployments.
+
+---
+
+## License
+
+Dual-licensed under **Apache-2.0** or **MIT**.
