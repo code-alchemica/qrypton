@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	qrypton "github.com/qrypton/qrypton-go"
+	qrypton "github.com/code-alchemica/qrypton/bindings/go"
 )
 
 func TestQryptonGoBinding(t *testing.T) {
