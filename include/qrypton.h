@@ -133,7 +133,7 @@ typedef struct QryptonBuffer {
  * Runtime, Hardening & Buffer Lifecycle
  * ------------------------------------------------------------------------- */
 
-/** Return NUL-terminated static semantic version string (e.g. "0.1.0"). */
+/** Return NUL-terminated static semantic version string (e.g. "0.1.1"). */
 const char *qrypton_version(void);
 
 /** Return NUL-terminated static, log-safe message for a QryptonStatus code. */

@@ -5,7 +5,7 @@
 #include "qrypton.h"
 
 int main(void) {
-    assert(strcmp(qrypton_version(), "0.1.0") == 0);
+    assert(strcmp(qrypton_version(), "0.1.1") == 0);
     assert(qrypton_harden_process() == QRYPTON_OK);
 
     /* NULL pointer safety */

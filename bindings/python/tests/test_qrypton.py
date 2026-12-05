@@ -7,7 +7,7 @@ import qrypton
 
 class QryptonPythonBindingTest(unittest.TestCase):
     def test_full_suite(self) -> None:
-        self.assertEqual(qrypton.version(), "0.1.0")
+        self.assertEqual(qrypton.version(), "0.1.1")
         qrypton.harden_process()
 
         with qrypton.Rng() as rng:
