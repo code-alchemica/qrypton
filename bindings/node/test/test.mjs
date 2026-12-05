@@ -37,7 +37,7 @@ import {
   version,
 } from "../index.mjs";
 
-assert.equal(version(), "0.1.0");
+assert.equal(version(), "0.1.1");
 hardenProcess();
 
 using rng = new Rng();

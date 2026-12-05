@@ -21,6 +21,7 @@ use core::fmt;
 use ml_kem::{
     B32, Decapsulate, DecapsulationKey1024, EncapsulationKey1024, KeyExport, MlKem1024, Seed,
 };
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Raw X25519 public key length (bytes).
@@ -53,10 +54,30 @@ const _: fn() = || {
 };
 
 /// Hybrid KEM encapsulation (public) key: **X25519 || ML-KEM-1024**.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct QryptonPublicKey {
     x25519: x25519_dalek::PublicKey,
     mlkem: EncapsulationKey1024,
+}
+
+impl ConstantTimeEq for QryptonPublicKey {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.x25519
+            .as_bytes()
+            .as_slice()
+            .ct_eq(other.x25519.as_bytes().as_slice())
+            & self
+                .mlkem
+                .to_bytes()
+                .as_slice()
+                .ct_eq(other.mlkem.to_bytes().as_slice())
+    }
+}
+
+impl PartialEq for QryptonPublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.ct_eq(other))
+    }
 }
 
 impl QryptonPublicKey {
@@ -242,11 +263,10 @@ impl QryptonEphemeralSecret {
         let x_pub = x25519_dalek::PublicKey::from(&x25519);
         validate_x25519_public_bytes(x_pub.as_bytes())?;
 
-        let coin = rng.bytes::<32>()?;
-        Ok(Self {
-            x25519,
-            mlkem_coin: SecretBytes::from_array(*coin),
-        })
+        // Fill `mlkem_coin` directly in-place to avoid any intermediate stack `[u8; 32]` copy.
+        let mut mlkem_coin = SecretBytes::<32>::zeroed();
+        rng.fill(mlkem_coin.expose_mut())?;
+        Ok(Self { x25519, mlkem_coin })
     }
 
     /// Consume this ephemeral secret to encapsulate a shared secret for `recipient`
@@ -323,10 +343,25 @@ impl fmt::Debug for QryptonEphemeralSecret {
 impl ZeroizeOnDrop for QryptonEphemeralSecret {}
 
 /// Encapsulated hybrid KEM ciphertext: `ephemeral_x25519_pk (32 B) || mlkem1024_ct (1568 B)`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct QryptonKemCiphertext {
     x25519_ephemeral_pk: [u8; X25519_CT_LEN],
     mlkem_ct: Box<[u8; ML_KEM_1024_CT_LEN]>,
+}
+
+impl ConstantTimeEq for QryptonKemCiphertext {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.x25519_ephemeral_pk
+            .as_slice()
+            .ct_eq(other.x25519_ephemeral_pk.as_slice())
+            & self.mlkem_ct.as_slice().ct_eq(other.mlkem_ct.as_slice())
+    }
+}
+
+impl PartialEq for QryptonKemCiphertext {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.ct_eq(other))
+    }
 }
 
 impl QryptonKemCiphertext {

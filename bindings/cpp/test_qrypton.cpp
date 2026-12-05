@@ -14,7 +14,7 @@ std::span<const uint8_t> as_bytes(std::string_view s) {
 
 int main() {
     qrypton::harden_process();
-    assert(qrypton::version() == "0.1.0");
+    assert(qrypton::version() == "0.1.1");
 
     qrypton::Rng rng;
     auto bob_kem = qrypton::KemSecretKey::generate(rng);

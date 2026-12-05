@@ -11,7 +11,7 @@ import (
 )
 
 func TestQryptonGoBinding(t *testing.T) {
-	if qrypton.Version() != "0.1.0" {
+	if qrypton.Version() != "0.1.1" {
 		t.Fatalf("unexpected version: %s", qrypton.Version())
 	}
 	if err := qrypton.HardenProcess(); err != nil {

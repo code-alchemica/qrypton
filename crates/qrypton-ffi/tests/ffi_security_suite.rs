@@ -124,7 +124,11 @@ fn assert_no_leftover_temps(dir: &Path) -> TestResult {
 fn ffi_null_pointer_and_length_overflow_fuzz_all_surfaces() -> TestResult {
     // Version & status messages (including unknown status codes).
     let ver = unsafe { CStr::from_ptr(qrypton_version()) }.to_str()?;
-    assert!(!ver.is_empty());
+    assert_eq!(
+        ver,
+        env!("CARGO_PKG_VERSION"),
+        "qrypton_version() must match CARGO_PKG_VERSION"
+    );
     for code in [
         QRYPTON_OK,
         QRYPTON_ERR_INVALID_LENGTH,

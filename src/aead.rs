@@ -44,6 +44,12 @@ const COMMIT_DOMAIN: &[u8] = b"QRYPTON-AEAD-COMMIT-v1";
 const SUBKEY_DOMAIN: &[u8] = b"QRYPTON-AEAD-SUBKEY-v1";
 const AAD_DOMAIN: &[u8] = b"QRYPTON-AEAD-AAD-v1";
 
+/// Compile-time guarantee that the expanded XChaCha20-Poly1305 key schedule wipes itself on drop.
+const _: fn() = || {
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<XChaCha20Poly1305>();
+};
+
 /// Exact wire byte length of a [`StreamHeader`] (`4 + 1 + 2 + 4 + 24 + 4 = 39` bytes).
 pub const STREAM_HEADER_LEN: usize = 39;
 
@@ -62,17 +68,32 @@ pub const MAX_CHUNK_SIZE: u32 = 16 * 1024 * 1024;
 /// Hard upper bound on chunks per stream (`2^48`) to prevent counter wrap-around.
 pub const MAX_STREAM_CHUNKS: u64 = 1u64 << 48;
 
-/// Derive `(commit_tag, subkey, bound_aad)` for one key-committing AEAD operation.
-fn derive_aead_state(
+/// Derive the 256-bit CMT-4 key-commitment tag for `(key, nonce, aad)`.
+fn derive_commit_tag(
     key: &QryptonAeadKey,
     nonce: &[u8; NONCE_LEN],
     aad: &[u8],
-) -> ([u8; COMMIT_TAG_LEN], SecretBytes<32>, [u8; 32]) {
-    let commit_tag = kdf::sha3_256_lp(&[COMMIT_DOMAIN, key.as_bytes(), nonce, aad]);
-    let subkey_raw = kdf::sha3_256_lp(&[SUBKEY_DOMAIN, key.as_bytes(), nonce, &commit_tag]);
-    let subkey = SecretBytes::from_array(subkey_raw);
-    let bound_aad = kdf::sha3_256_lp(&[AAD_DOMAIN, aad, &commit_tag]);
-    (commit_tag, subkey, bound_aad)
+) -> [u8; COMMIT_TAG_LEN] {
+    kdf::sha3_256_lp(&[COMMIT_DOMAIN, key.as_bytes(), nonce, aad])
+}
+
+/// Derive `(subkey, bound_aad)` bound to a specific `commit_tag`, wiping intermediate stack bytes.
+fn derive_subkey_and_aad(
+    key: &QryptonAeadKey,
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    commit_tag: &[u8; COMMIT_TAG_LEN],
+) -> (SecretBytes<32>, [u8; 32]) {
+    let subkey_raw = Zeroizing::new(kdf::sha3_256_lp(&[
+        SUBKEY_DOMAIN,
+        key.as_bytes(),
+        nonce,
+        commit_tag,
+    ]));
+    let mut subkey = SecretBytes::<32>::zeroed();
+    subkey.expose_mut().copy_from_slice(subkey_raw.as_slice());
+    let bound_aad = kdf::sha3_256_lp(&[AAD_DOMAIN, aad, commit_tag]);
+    (subkey, bound_aad)
 }
 
 /// Encrypt and authenticate `plaintext` under `key`, consuming the single-use `nonce`.
@@ -95,7 +116,8 @@ pub fn encrypt(
     }
 
     let nonce_bytes = nonce.into_bytes();
-    let (commit_tag, subkey, bound_aad) = derive_aead_state(key, &nonce_bytes, aad);
+    let commit_tag = derive_commit_tag(key, &nonce_bytes, aad);
+    let (subkey, bound_aad) = derive_subkey_and_aad(key, &nonce_bytes, aad, &commit_tag);
 
     let cipher = XChaCha20Poly1305::new(subkey.expose().into());
     let mut body = Vec::with_capacity(plaintext.len().saturating_add(AEAD_TAG_LEN));
@@ -127,14 +149,17 @@ pub fn decrypt(
     }
 
     let nonce_bytes = ciphertext.nonce();
-    let (expected_commit, subkey, bound_aad) = derive_aead_state(key, nonce_bytes, aad);
+    let wire_commit = ciphertext.commit_tag();
+    let expected_commit = derive_commit_tag(key, nonce_bytes, aad);
 
-    // 1. Constant-time key-commitment verification.
-    let commit_ok = expected_commit
-        .as_slice()
-        .ct_eq(ciphertext.commit_tag().as_slice());
+    // 1. Constant-time 256-bit CMT-4 key-commitment verification.
+    let commit_ok = expected_commit.as_slice().ct_eq(wire_commit.as_slice());
 
-    // 2. Always execute AEAD decryption into a zeroizing buffer (no timing oracle).
+    // 2. Bind the wire `commit_tag` into `subkey` and `bound_aad` so any tampered commitment tag
+    //    also fails Poly1305 authentication identically (eliminating any ChaCha20 XOR timing
+    //    difference between bad-commit-tag and bad-Poly1305-tag rejections while keeping the
+    //    wire format 100% unchanged for valid ciphertexts).
+    let (subkey, bound_aad) = derive_subkey_and_aad(key, nonce_bytes, aad, wire_commit);
     let cipher = XChaCha20Poly1305::new(subkey.expose().into());
     let mut buf = Zeroizing::new(ciphertext.body().to_vec());
     let dec_res = cipher.decrypt_in_place(&(*nonce_bytes).into(), &bound_aad, &mut *buf);

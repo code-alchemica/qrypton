@@ -40,6 +40,12 @@ pub const APT_WINDOW: u32 = 512;
 /// sample) with W = 512, H = 6, alpha = 2^-40, computed exactly with rational arithmetic.
 pub const APT_CUTOFF: u32 = 36;
 
+/// Compile-time guarantee that the SHAKE256 sponge state wipes itself on drop.
+const _: fn() = || {
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<Shake256>();
+};
+
 /// Constant-time continuous health tester (Repetition Count + Adaptive Proportion).
 #[derive(Default)]
 struct HealthTester {
@@ -229,6 +235,8 @@ impl rand_core::TryCryptoRng for QryptonRng {}
 // ---------------------------------------------------------------------------------
 #[cfg(all(feature = "hw-rng", target_arch = "x86_64"))]
 mod hw {
+    use zeroize::Zeroize;
+
     #[allow(unsafe_code)]
     #[target_feature(enable = "rdseed")]
     unsafe fn rdseed64() -> Option<u64> {
@@ -238,10 +246,13 @@ mod hw {
             #[allow(unused_unsafe)]
             let ok = unsafe { core::arch::x86_64::_rdseed64_step(&mut v) };
             if ok == 1 {
-                return Some(v);
+                let out = v;
+                v.zeroize();
+                return Some(out);
             }
             core::hint::spin_loop();
         }
+        v.zeroize();
         None
     }
 
@@ -252,13 +263,16 @@ mod hw {
         }
         for chunk in out.chunks_mut(8) {
             // SAFETY: the CPU feature was detected at runtime just above.
-            let Some(word) = (unsafe { rdseed64() }) else {
+            let Some(mut word) = (unsafe { rdseed64() }) else {
+                out.zeroize();
                 return false;
             };
-            let bytes = word.to_le_bytes();
+            let mut bytes = word.to_le_bytes();
+            word.zeroize();
             for (dst, src) in chunk.iter_mut().zip(bytes.iter()) {
                 *dst = *src;
             }
+            bytes.zeroize();
         }
         true
     }

@@ -10,7 +10,7 @@ public final class QryptonTest {
     }
 
     public static void main(String[] args) throws Exception {
-        check("0.1.0".equals(Qrypton.version()), "version mismatch");
+        check("0.1.1".equals(Qrypton.version()), "version mismatch");
         Qrypton.hardenProcess();
 
         byte[] msg = "Java JNI zero-trust post-quantum message".getBytes(StandardCharsets.UTF_8);

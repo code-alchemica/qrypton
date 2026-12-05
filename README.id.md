@@ -4,7 +4,7 @@
 
 **Library Kriptografi Hybrid Post-Quantum Zero-Trust**
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/badge/release-v0.1.1-blue)](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.1)
 [![Rust](https://img.shields.io/badge/rust-edition%202024%20%7C%20forbid(unsafe__code)-orange)](src/lib.rs)
 [![NIST PQC](https://img.shields.io/badge/NIST%20PQC-FIPS%20203%20%7C%20204%20%7C%20205-brightgreen)](README.id.md#1-matriks-ancaman--jaminan-keamanan)
 [![Languages](https://img.shields.io/badge/bindings-10%20bahasa-purple)](README.id.md#5-kompatibilitas-multi-bahasa-10-bahasa-pemrograman)
@@ -29,7 +29,7 @@
 
 ```toml
 [dependencies]
-qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.0" }
+qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.1" }
 # Fitur opsional: "slh-dsa" (FIPS 205 Root of Trust), "hardening" (mlock + RLIMIT_CORE=0 + x86_64 RDSEED)
 ```
 

@@ -6,7 +6,7 @@ static void Check(bool cond, string msg)
     if (!cond) throw new Exception($"Assertion failed: {msg}");
 }
 
-Check(QryptonCrypto.Version == "0.1.0", "version mismatch");
+Check(QryptonCrypto.Version == "0.1.1", "version mismatch");
 QryptonCrypto.HardenProcess();
 
 byte[] msg = Encoding.UTF8.GetBytes("C# .NET 10 zero-trust post-quantum message");
