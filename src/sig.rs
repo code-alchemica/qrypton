@@ -528,8 +528,7 @@ pub mod root {
         /// # Errors
         /// Returns [`QryptonError::InvalidLength`] if the byte slice has the wrong length.
         pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-            let inner =
-                SlhVk::<P>::try_from(bytes).map_err(|_| QryptonError::InvalidLength)?;
+            let inner = SlhVk::<P>::try_from(bytes).map_err(|_| QryptonError::InvalidLength)?;
             Ok(Self::from_inner(inner))
         }
 
@@ -544,12 +543,7 @@ pub mod root {
         /// # Errors
         /// * [`QryptonError::ContextTooLong`] if `context.len() > MAX_CONTEXT_LEN`.
         /// * [`QryptonError::VerificationFailed`] if verification fails.
-        pub fn verify(
-            &self,
-            message: &[u8],
-            context: &[u8],
-            sig: &RootSignature<P>,
-        ) -> Result<()> {
+        pub fn verify(&self, message: &[u8], context: &[u8], sig: &RootSignature<P>) -> Result<()> {
             if context.len() > MAX_CONTEXT_LEN {
                 return Err(QryptonError::ContextTooLong);
             }
@@ -609,8 +603,7 @@ pub mod root {
         /// # Errors
         /// Returns [`QryptonError::InvalidLength`] if the byte slice has the wrong length.
         pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-            let inner =
-                SlhSk::<P>::try_from(bytes).map_err(|_| QryptonError::InvalidLength)?;
+            let inner = SlhSk::<P>::try_from(bytes).map_err(|_| QryptonError::InvalidLength)?;
             let vk = RootVerifyingKey::from_inner(inner.as_ref().clone());
             Ok(Self {
                 inner,
@@ -693,8 +686,7 @@ pub mod root {
         /// # Errors
         /// Returns [`QryptonError::InvalidLength`] if the byte slice has the wrong length.
         pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-            let inner =
-                SlhSig::<P>::try_from(bytes).map_err(|_| QryptonError::InvalidLength)?;
+            let inner = SlhSig::<P>::try_from(bytes).map_err(|_| QryptonError::InvalidLength)?;
             Ok(Self { inner })
         }
     }

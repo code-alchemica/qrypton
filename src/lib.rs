@@ -73,8 +73,7 @@ pub const STREAM_ENVELOPE_PREAMBLE_LEN: usize = STREAM_ENV_PREFIX_LEN + KEM_CIPH
 
 /// Total preamble size preceding authenticated STREAM chunks
 /// (`7 B prefix + 1600 B hybrid KEM CT + 4691 B hybrid signature`).
-pub const AUTH_STREAM_ENVELOPE_PREAMBLE_LEN: usize =
-    STREAM_ENVELOPE_PREAMBLE_LEN + SIGNATURE_LEN;
+pub const AUTH_STREAM_ENVELOPE_PREAMBLE_LEN: usize = STREAM_ENVELOPE_PREAMBLE_LEN + SIGNATURE_LEN;
 
 /// Encrypt and authenticate `plaintext` for `recipient` using an anonymous hybrid envelope
 /// (`CipherSuite::HybridKemAead = 0x0001`).
@@ -157,8 +156,7 @@ pub fn open(
     let kem_ct = QryptonKemCiphertext::from_bytes(kem_slice)?;
     let aead_ct = QryptonCiphertext::from_bytes(aead_slice)?;
 
-    let shared =
-        kem::decapsulate_for_suite(CipherSuite::HybridKemAead, recipient_sk, &kem_ct)?;
+    let shared = kem::decapsulate_for_suite(CipherSuite::HybridKemAead, recipient_sk, &kem_ct)?;
     let aead_key = shared.into_aead_key(b"QRYPTON-ENVELOPE-ANON-v1")?;
 
     let recipient_fp = recipient_sk.public_key().fingerprint();
@@ -305,11 +303,7 @@ pub fn open_authenticated(
     let kem_ct = QryptonKemCiphertext::from_bytes(kem_slice)?;
     let aead_ct = QryptonCiphertext::from_bytes(aead_slice)?;
 
-    let shared = kem::decapsulate_for_suite(
-        CipherSuite::HybridSigncrypted,
-        recipient_sk,
-        &kem_ct,
-    )?;
+    let shared = kem::decapsulate_for_suite(CipherSuite::HybridSigncrypted, recipient_sk, &kem_ct)?;
     let aead_key = shared.into_aead_key(b"QRYPTON-ENVELOPE-AUTH-v1")?;
 
     let bound_aad = kdf::sha3_256_lp(&[
@@ -339,6 +333,9 @@ pub fn seal_stream<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<u64> {
+    if !(aead::MIN_CHUNK_SIZE..=aead::MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(QryptonError::InvalidLength);
+    }
     let (kem_ct, shared) = kem::encapsulate_for_suite(CipherSuite::HybridStream, recipient, rng)?;
     let stream_key = shared.into_aead_key(b"QRYPTON-STREAM-ENV-KEY-v1")?;
     let kem_ct_bytes = kem_ct.to_bytes();
@@ -352,12 +349,8 @@ pub fn seal_stream<R: Read, W: Write>(
     writer.write_all(&preamble)?;
 
     let recipient_fp = recipient.fingerprint();
-    let stream_aad = kdf::sha3_256_lp(&[
-        b"QRYPTON-STREAM-ENV-AAD-v1",
-        &preamble,
-        &recipient_fp,
-        aad,
-    ]);
+    let stream_aad =
+        kdf::sha3_256_lp(&[b"QRYPTON-STREAM-ENV-AAD-v1", &preamble, &recipient_fp, aad]);
 
     aead::encrypt_stream(&stream_key, &stream_aad, chunk_size, rng, reader, writer)
 }
@@ -401,24 +394,29 @@ pub fn open_stream<R: Read, W: Write>(
     writer: &mut W,
 ) -> Result<u64> {
     let mut preamble = vec![0u8; STREAM_ENVELOPE_PREAMBLE_LEN];
-    reader
-        .read_exact(&mut preamble)
-        .map_err(|_| QryptonError::InvalidLength)?;
+    let map_read_err = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            QryptonError::InvalidLength
+        } else {
+            QryptonError::Io
+        }
+    };
+    {
+        let (prefix_dst, rest_dst) = preamble.split_at_mut(STREAM_ENV_PREFIX_LEN);
+        reader.read_exact(prefix_dst).map_err(map_read_err)?;
+        parse_stream_prefix(prefix_dst, CipherSuite::HybridStream)?;
+        reader.read_exact(rest_dst).map_err(map_read_err)?;
+    }
 
-    let (prefix, kem_slice) = preamble.split_at(STREAM_ENV_PREFIX_LEN);
-    parse_stream_prefix(prefix, CipherSuite::HybridStream)?;
+    let (_prefix, kem_slice) = preamble.split_at(STREAM_ENV_PREFIX_LEN);
 
     let kem_ct = QryptonKemCiphertext::from_bytes(kem_slice)?;
     let shared = kem::decapsulate_for_suite(CipherSuite::HybridStream, recipient_sk, &kem_ct)?;
     let stream_key = shared.into_aead_key(b"QRYPTON-STREAM-ENV-KEY-v1")?;
 
     let recipient_fp = recipient_sk.public_key().fingerprint();
-    let stream_aad = kdf::sha3_256_lp(&[
-        b"QRYPTON-STREAM-ENV-AAD-v1",
-        &preamble,
-        &recipient_fp,
-        aad,
-    ]);
+    let stream_aad =
+        kdf::sha3_256_lp(&[b"QRYPTON-STREAM-ENV-AAD-v1", &preamble, &recipient_fp, aad]);
 
     aead::decrypt_stream(&stream_key, &stream_aad, reader, writer)
 }
@@ -442,6 +440,9 @@ pub fn seal_stream_authenticated<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<u64> {
+    if !(aead::MIN_CHUNK_SIZE..=aead::MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(QryptonError::InvalidLength);
+    }
     let (kem_ct, shared) =
         kem::encapsulate_for_suite(CipherSuite::HybridStreamAuthenticated, recipient_pk, rng)?;
     let stream_key = shared.into_aead_key(b"QRYPTON-STREAM-AUTH-KEY-v1")?;
@@ -501,12 +502,21 @@ pub fn open_stream_authenticated<R: Read, W: Write>(
     writer: &mut W,
 ) -> Result<u64> {
     let mut preamble = vec![0u8; AUTH_STREAM_ENVELOPE_PREAMBLE_LEN];
-    reader
-        .read_exact(&mut preamble)
-        .map_err(|_| QryptonError::InvalidLength)?;
+    let map_read_err = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            QryptonError::InvalidLength
+        } else {
+            QryptonError::Io
+        }
+    };
+    {
+        let (prefix_dst, rest_dst) = preamble.split_at_mut(STREAM_ENV_PREFIX_LEN);
+        reader.read_exact(prefix_dst).map_err(map_read_err)?;
+        parse_stream_prefix(prefix_dst, CipherSuite::HybridStreamAuthenticated)?;
+        reader.read_exact(rest_dst).map_err(map_read_err)?;
+    }
 
     let (prefix, rest) = preamble.split_at(STREAM_ENV_PREFIX_LEN);
-    parse_stream_prefix(prefix, CipherSuite::HybridStreamAuthenticated)?;
     let (kem_slice, sig_slice) = rest.split_at(KEM_CIPHERTEXT_LEN);
 
     let recipient_fp = recipient_sk.public_key().fingerprint();

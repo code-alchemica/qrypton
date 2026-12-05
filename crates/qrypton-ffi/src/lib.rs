@@ -29,11 +29,21 @@ use qrypton::{
     open, open_authenticated, open_stream, open_stream_authenticated, seal, seal_authenticated,
     seal_stream, seal_stream_authenticated,
 };
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
+
+/// Streaming file I/O buffer size (64 KiB, deterministically zeroized on drop).
+const STREAM_IO_BUF_LEN: usize = 64 * 1024;
+
+/// Monotonic counter for race-free unique sibling temp file creation.
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SLH_DSA_256F_VK_LEN: usize = 64;
 const SLH_DSA_256F_SK_LEN: usize = 128;
@@ -122,7 +132,11 @@ impl QryptonBuffer {
     }
 
     fn from_vec(mut vec: Vec<u8>, is_secret: bool) -> Self {
-        vec.shrink_to_fit();
+        // Never shrink secret buffers: `Vec::shrink_to_fit` can reallocate and free the old
+        // backing allocation without zeroizing residual plaintext bytes.
+        if !is_secret {
+            vec.shrink_to_fit();
+        }
         let mut md = ManuallyDrop::new(vec);
         let data = if md.capacity() == 0 {
             ptr::null_mut()
@@ -217,6 +231,34 @@ unsafe fn write_fixed<const N: usize>(dst: *mut u8, src: &[u8; N]) -> Result<(),
     Ok(())
 }
 
+/// Null-check and deterministically wipe a fixed-size caller secret output buffer upfront so
+/// stale secret material never persists if a subsequent validation or crypto step fails.
+unsafe fn zero_out_fixed<const N: usize>(dst: *mut u8) -> Result<(), QryptonStatus> {
+    if dst.is_null() {
+        return Err(QRYPTON_ERR_NULL_POINTER);
+    }
+    // SAFETY: Caller guarantees `dst` has at least `N` writable bytes.
+    let out = unsafe { core::slice::from_raw_parts_mut(dst, N) };
+    out.zeroize();
+    Ok(())
+}
+
+/// Null-check and reset a caller-provided [`QryptonBuffer`] slot to empty upfront so
+/// calling [`qrypton_buffer_free`] in a C cleanup block is always safe even on early error.
+unsafe fn init_out_buffer(dst: *mut QryptonBuffer) -> Result<(), QryptonStatus> {
+    let slot = unsafe { mut_from_raw(dst)? };
+    *slot = QryptonBuffer::empty();
+    Ok(())
+}
+
+/// Null-check and reset a caller-provided opaque handle out-pointer to NULL upfront so
+/// calling `qrypton_*_free` in a C cleanup block is always safe even on early error.
+unsafe fn init_out_handle<T>(dst: *mut *mut T) -> Result<(), QryptonStatus> {
+    let slot = unsafe { mut_from_raw(dst)? };
+    *slot = ptr::null_mut();
+    Ok(())
+}
+
 unsafe fn write_buffer(dst: *mut QryptonBuffer, buf: QryptonBuffer) -> Result<(), QryptonStatus> {
     let slot = unsafe { mut_from_raw(dst)? };
     *slot = buf;
@@ -255,8 +297,179 @@ unsafe fn cstr_to_path(ptr: *const c_char) -> Result<PathBuf, QryptonStatus> {
     Ok(PathBuf::from(s))
 }
 
-/// Run a streaming file operation in O(chunk_size) RAM, rejecting in-place overwrite
-/// and removing any partial output file if authentication, verification, or I/O fails.
+/// Buffered reader backed by a [`Zeroizing`] heap buffer so plaintext input chunks are
+/// deterministically wiped on drop (including across error returns and panic unwinds).
+struct ZeroizingBufReader<R: Read> {
+    inner: R,
+    buf: Zeroizing<Vec<u8>>,
+    pos: usize,
+    filled: usize,
+}
+
+impl<R: Read> ZeroizingBufReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Zeroizing::new(vec![0u8; STREAM_IO_BUF_LEN]),
+            pos: 0,
+            filled: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for ZeroizingBufReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.pos < self.filled {
+            let avail = self.filled.saturating_sub(self.pos);
+            let n = dst.len().min(avail);
+            let end = self.pos.saturating_add(n);
+            if let (Some(src_slice), Some(dst_slice)) =
+                (self.buf.get(self.pos..end), dst.get_mut(..n))
+            {
+                dst_slice.copy_from_slice(src_slice);
+                self.pos = end;
+                return Ok(n);
+            }
+            return Err(io::Error::other("buffer bounds error"));
+        }
+        if dst.len() >= self.buf.len() {
+            return self.inner.read(dst);
+        }
+        let n = self.inner.read(self.buf.as_mut_slice())?;
+        self.pos = 0;
+        self.filled = n;
+        let to_copy = dst.len().min(n);
+        if let (Some(src_slice), Some(dst_slice)) =
+            (self.buf.get(..to_copy), dst.get_mut(..to_copy))
+        {
+            dst_slice.copy_from_slice(src_slice);
+            self.pos = to_copy;
+            Ok(to_copy)
+        } else {
+            Err(io::Error::other("buffer bounds error"))
+        }
+    }
+}
+
+/// Buffered writer backed by a [`Zeroizing`] heap buffer so decrypted plaintext chunks are
+/// deterministically wiped on drop without flushing unauthenticated data on error.
+struct ZeroizingBufWriter<W: Write> {
+    inner: W,
+    buf: Zeroizing<Vec<u8>>,
+    filled: usize,
+}
+
+impl<W: Write> ZeroizingBufWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            buf: Zeroizing::new(vec![0u8; STREAM_IO_BUF_LEN]),
+            filled: 0,
+        }
+    }
+
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if self.filled == 0 {
+            return Ok(());
+        }
+        let n = self.filled;
+        self.filled = 0;
+        let slice = self
+            .buf
+            .get(..n)
+            .ok_or_else(|| io::Error::other("buffer bounds error"))?;
+        self.inner.write_all(slice)
+    }
+}
+
+impl<W: Write> Write for ZeroizingBufWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let free = self.buf.len().saturating_sub(self.filled);
+        if data.len() > free {
+            self.flush_buf()?;
+        }
+        if data.len() >= self.buf.len() {
+            self.inner.write_all(data)?;
+            return Ok(data.len());
+        }
+        let end = self.filled.saturating_add(data.len());
+        let dst = self
+            .buf
+            .get_mut(self.filled..end)
+            .ok_or_else(|| io::Error::other("buffer bounds error"))?;
+        dst.copy_from_slice(data);
+        self.filled = end;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf()?;
+        self.inner.flush()
+    }
+}
+
+/// RAII cleanup guard ensuring sibling temporary files are deleted on any error or panic.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Create an exclusive (`O_CREAT | O_EXCL`), owner-only (`0600` on Unix) sibling temp file
+/// in `out_path`'s parent directory so unauthenticated plaintext never touches `out_path`.
+fn create_secure_sibling_temp(out_path: &Path) -> Result<(PathBuf, File), QryptonStatus> {
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    for _ in 0..64u32 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let candidate = parent.join(format!(".qrypton-tmp-{pid:x}-{seq:x}-{nanos:x}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(QRYPTON_ERR_IO),
+        }
+    }
+    Err(QRYPTON_ERR_IO)
+}
+
+/// Run a streaming file operation in O(chunk_size) RAM with hardened filesystem semantics:
+/// * Rejects in-place same-path, symlink, hardlink (same-inode), and directory outputs.
+/// * Uses zeroizing 64 KiB read/write buffers so plaintext chunks never linger on the heap.
+/// * Writes exclusively into a `0600` (`O_CREAT | O_EXCL`) sibling temp file and atomically
+///   renames it onto `output_path` **only** after full cryptographic authentication succeeds.
+/// * On any error, deletes only the temp file so pre-existing `output_path` is never corrupted.
 unsafe fn run_file_stream<F>(
     input_path: *const c_char,
     output_path: *const c_char,
@@ -264,45 +477,85 @@ unsafe fn run_file_stream<F>(
     op: F,
 ) -> Result<(), QryptonStatus>
 where
-    F: FnOnce(&mut BufReader<File>, &mut BufWriter<File>) -> qrypton::Result<u64>,
+    F: FnOnce(&mut ZeroizingBufReader<File>, &mut ZeroizingBufWriter<File>) -> qrypton::Result<u64>,
 {
+    if !out_bytes_processed.is_null() {
+        let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+        *slot = 0;
+    }
+
     let in_path = unsafe { cstr_to_path(input_path)? };
     let out_path = unsafe { cstr_to_path(output_path)? };
     if in_path == out_path {
         return Err(QRYPTON_ERR_INVALID_STATE);
     }
-    if let (Ok(ci), Ok(co)) = (std::fs::canonicalize(&in_path), std::fs::canonicalize(&out_path))
-        && ci == co
+
+    // Refuse symlink or directory outputs before opening anything.
+    let existing_out_meta = match std::fs::symlink_metadata(&out_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(QRYPTON_ERR_INVALID_STATE);
+            }
+            if meta.is_dir() {
+                return Err(QRYPTON_ERR_IO);
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(QRYPTON_ERR_IO),
+    };
+
+    let in_file = File::open(&in_path).map_err(|_| QRYPTON_ERR_IO)?;
+    let in_meta = in_file.metadata().map_err(|_| QRYPTON_ERR_IO)?;
+    if in_meta.is_dir() {
+        return Err(QRYPTON_ERR_IO);
+    }
+
+    // Reject hardlink / alias same-inode overwrite on Unix.
+    #[cfg(unix)]
+    if let Some(ref out_meta) = existing_out_meta
+        && in_meta.dev() == out_meta.dev()
+        && in_meta.ino() == out_meta.ino()
+    {
+        return Err(QRYPTON_ERR_INVALID_STATE);
+    }
+    #[cfg(not(unix))]
+    let _ = existing_out_meta;
+
+    if let (Ok(ci), Ok(co)) = (
+        std::fs::canonicalize(&in_path),
+        std::fs::canonicalize(&out_path),
+    ) && ci == co
     {
         return Err(QRYPTON_ERR_INVALID_STATE);
     }
 
-    let in_file = File::open(&in_path).map_err(|_| QRYPTON_ERR_IO)?;
-    let out_file = File::create(&out_path).map_err(|_| QRYPTON_ERR_IO)?;
+    let (tmp_path, tmp_file) = create_secure_sibling_temp(&out_path)?;
+    let mut guard = TempFileGuard::new(tmp_path.clone());
 
-    let result = {
-        let mut reader = BufReader::new(in_file);
-        let mut writer = BufWriter::new(out_file);
-        match op(&mut reader, &mut writer) {
-            Ok(bytes) => writer.flush().map(|()| bytes).map_err(|_| QRYPTON_ERR_IO),
-            Err(err) => Err(map_err(err)),
-        }
+    let bytes = {
+        let mut reader = ZeroizingBufReader::new(in_file);
+        let mut writer = ZeroizingBufWriter::new(tmp_file);
+        let n = op(&mut reader, &mut writer).map_err(map_err)?;
+        writer.flush().map_err(|_| QRYPTON_ERR_IO)?;
+        n
     };
 
-    match result {
-        Ok(bytes) => {
-            if !out_bytes_processed.is_null() {
-                let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-                *slot = bytes;
-            }
-            Ok(())
-        }
-        Err(code) => {
-            // Ensure no partial or unauthenticated bytes linger on disk.
-            let _ = std::fs::remove_file(&out_path);
-            Err(code)
-        }
+    // Re-check symlink status immediately before atomic publish to narrow TOCTOU windows.
+    if let Ok(meta) = std::fs::symlink_metadata(&out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(QRYPTON_ERR_INVALID_STATE);
     }
+
+    std::fs::rename(&tmp_path, &out_path).map_err(|_| QRYPTON_ERR_IO)?;
+    guard.disarm();
+
+    if !out_bytes_processed.is_null() {
+        let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+        *slot = bytes;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -370,11 +623,20 @@ pub unsafe extern "C" fn qrypton_secure_zero(ptr: *mut u8, len: usize) {
 pub unsafe extern "C" fn qrypton_buffer_free(buf: *mut QryptonBuffer) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Ok(slot) = unsafe { mut_from_raw(buf) } {
-            if !slot.data.is_null() && slot.cap > 0 {
+            if !slot.data.is_null()
+                && slot.cap > 0
+                && slot.len <= slot.cap
+                && slot.cap <= isize::MAX as usize
+            {
                 // SAFETY: `data`, `len`, `cap` originated from `QryptonBuffer::from_vec`.
                 let mut vec = unsafe { Vec::from_raw_parts(slot.data, slot.len, slot.cap) };
                 if slot.is_secret != 0 {
                     vec.zeroize();
+                    for spare in vec.spare_capacity_mut() {
+                        // SAFETY: Volatile zero write initializes and clears each spare byte.
+                        unsafe { ptr::write_volatile(spare.as_mut_ptr(), 0u8) };
+                    }
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
                 }
                 drop(vec);
             }
@@ -394,9 +656,7 @@ pub unsafe extern "C" fn qrypton_buffer_free(buf: *mut QryptonBuffer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_rng_new(out_rng: *mut *mut QryptonRngHandle) -> QryptonStatus {
     ffi_guard(|| {
-        if out_rng.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_handle(out_rng)? };
         let rng = QryptonRng::new().map_err(map_err)?;
         unsafe { write_out_handle(out_rng, QryptonRngHandle(rng)) }
     })
@@ -448,7 +708,8 @@ pub unsafe extern "C" fn qrypton_kem_keypair_generate(
     out_pk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_pk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_pk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let rng_h = unsafe { mut_from_raw(rng)? };
@@ -470,7 +731,8 @@ pub unsafe extern "C" fn qrypton_kem_secret_from_seed(
     out_pk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_pk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_pk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let seed_slice = unsafe { slice_from_raw(seed, SECRET_SEED_LEN)? };
@@ -494,9 +756,7 @@ pub unsafe extern "C" fn qrypton_kem_secret_export_seed(
     out_seed: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_seed.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { zero_out_fixed::<SECRET_SEED_LEN>(out_seed)? };
         let sk_h = unsafe { ref_from_raw(sk)? };
         let seed = sk_h.0.export_seed().map_err(map_err)?;
         unsafe { write_fixed::<SECRET_SEED_LEN>(out_seed, &seed) }
@@ -554,7 +814,8 @@ pub unsafe extern "C" fn qrypton_kem_encapsulate(
     out_shared_secret: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_ct.is_null() || out_shared_secret.is_null() {
+        unsafe { zero_out_fixed::<KEY_LEN>(out_shared_secret)? };
+        if out_ct.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let pk_slice = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
@@ -580,9 +841,7 @@ pub unsafe extern "C" fn qrypton_kem_decapsulate(
     out_shared_secret: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_shared_secret.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { zero_out_fixed::<KEY_LEN>(out_shared_secret)? };
         let sk_h = unsafe { ref_from_raw(sk)? };
         let ct_slice = unsafe { slice_from_raw(ct, KEM_CIPHERTEXT_LEN)? };
         let parsed_ct = QryptonKemCiphertext::from_bytes(ct_slice).map_err(map_err)?;
@@ -619,7 +878,8 @@ pub unsafe extern "C" fn qrypton_sig_keypair_generate(
     out_vk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_vk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_vk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let rng_h = unsafe { mut_from_raw(rng)? };
@@ -642,7 +902,8 @@ pub unsafe extern "C" fn qrypton_sig_secret_from_seed(
     out_vk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_vk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_vk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let seed_slice = unsafe { slice_from_raw(seed, SIGNING_SEED_LEN)? };
@@ -667,9 +928,7 @@ pub unsafe extern "C" fn qrypton_sig_secret_export_seed(
     out_seed: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_seed.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { zero_out_fixed::<SIGNING_SEED_LEN>(out_seed)? };
         let sk_h = unsafe { ref_from_raw(sk)? };
         let seed = sk_h.0.export_seed();
         unsafe { write_fixed::<SIGNING_SEED_LEN>(out_seed, &seed) }
@@ -805,7 +1064,8 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256f_keypair_generate(
     out_vk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_vk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_vk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let rng_h = unsafe { mut_from_raw(rng)? };
@@ -831,7 +1091,8 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256f_secret_from_bytes(
     out_vk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_vk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_vk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let raw = unsafe { slice_from_raw(sk_bytes, SLH_DSA_256F_SK_LEN)? };
@@ -856,9 +1117,7 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256f_secret_export_bytes(
     out_sk_bytes: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk_bytes.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { zero_out_fixed::<SLH_DSA_256F_SK_LEN>(out_sk_bytes)? };
         let sk_h = unsafe { ref_from_raw(sk)? };
         let exported = sk_h.0.export_bytes();
         if exported.len() != SLH_DSA_256F_SK_LEN {
@@ -904,9 +1163,7 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256f_sign(
     out_sig: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sig.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_sig)? };
         let sk_h = unsafe { ref_from_raw(sk)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
         let msg_s = unsafe { slice_from_raw(msg, msg_len)? };
@@ -965,7 +1222,8 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256s_keypair_generate(
     out_vk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_vk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_vk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let rng_h = unsafe { mut_from_raw(rng)? };
@@ -991,7 +1249,8 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256s_secret_from_bytes(
     out_vk: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk.is_null() || out_vk.is_null() {
+        unsafe { init_out_handle(out_sk)? };
+        if out_vk.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let raw = unsafe { slice_from_raw(sk_bytes, SLH_DSA_256S_SK_LEN)? };
@@ -1016,9 +1275,7 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256s_secret_export_bytes(
     out_sk_bytes: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sk_bytes.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { zero_out_fixed::<SLH_DSA_256S_SK_LEN>(out_sk_bytes)? };
         let sk_h = unsafe { ref_from_raw(sk)? };
         let exported = sk_h.0.export_bytes();
         if exported.len() != SLH_DSA_256S_SK_LEN {
@@ -1064,9 +1321,7 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256s_sign(
     out_sig: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_sig.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_sig)? };
         let sk_h = unsafe { ref_from_raw(sk)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
         let msg_s = unsafe { slice_from_raw(msg, msg_len)? };
@@ -1134,10 +1389,18 @@ pub unsafe extern "C" fn qrypton_hkdf_sha3_512(
     out_key_len: usize,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        let salt_s = unsafe { slice_from_raw(salt, salt_len)? };
-        let ikm_s = unsafe { slice_from_raw(ikm, ikm_len)? };
-        let info_s = unsafe { slice_from_raw(info, info_len)? };
         let out_s = unsafe { mut_slice_from_raw(out_key, out_key_len)? };
+        let (salt_s, ikm_s, info_s) = match (
+            unsafe { slice_from_raw(salt, salt_len) },
+            unsafe { slice_from_raw(ikm, ikm_len) },
+            unsafe { slice_from_raw(info, info_len) },
+        ) {
+            (Ok(s), Ok(i), Ok(n)) => (s, i, n),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                out_s.zeroize();
+                return Err(e);
+            }
+        };
         kdf::hkdf_sha3_512(salt_s, ikm_s, info_s, out_s).map_err(map_err)
     })
 }
@@ -1156,9 +1419,7 @@ pub unsafe extern "C" fn qrypton_aead_key_generate(
     out_key: *mut *mut QryptonAeadKeyHandle,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_key.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_handle(out_key)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
         let key = QryptonAeadKey::generate(&mut rng_h.0).map_err(map_err)?;
         unsafe { write_out_handle(out_key, QryptonAeadKeyHandle(key)) }
@@ -1175,9 +1436,7 @@ pub unsafe extern "C" fn qrypton_aead_key_from_bytes(
     out_key: *mut *mut QryptonAeadKeyHandle,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_key.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_handle(out_key)? };
         let slice = unsafe { slice_from_raw(key_bytes, KEY_LEN)? };
         let key = QryptonAeadKey::try_from_slice(slice).map_err(map_err)?;
         unsafe { write_out_handle(out_key, QryptonAeadKeyHandle(key)) }
@@ -1199,9 +1458,7 @@ pub unsafe extern "C" fn qrypton_aead_encrypt(
     out_ciphertext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_ciphertext.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_ciphertext)? };
         let key_h = unsafe { ref_from_raw(key)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
@@ -1209,7 +1466,12 @@ pub unsafe extern "C" fn qrypton_aead_encrypt(
 
         let nonce = QryptonNonce::generate(&mut rng_h.0).map_err(map_err)?;
         let ct = aead::encrypt(&key_h.0, nonce, pt, aad_s).map_err(map_err)?;
-        unsafe { write_buffer(out_ciphertext, QryptonBuffer::from_vec(ct.to_bytes(), false)) }
+        unsafe {
+            write_buffer(
+                out_ciphertext,
+                QryptonBuffer::from_vec(ct.to_bytes(), false),
+            )
+        }
     })
 }
 
@@ -1227,9 +1489,7 @@ pub unsafe extern "C" fn qrypton_aead_decrypt(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_plaintext.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_plaintext)? };
         let key_h = unsafe { ref_from_raw(key)? };
         let ct_s = unsafe { slice_from_raw(ciphertext, ciphertext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1269,6 +1529,10 @@ pub unsafe extern "C" fn qrypton_aead_encrypt_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if !out_bytes_processed.is_null() {
+            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+            *slot = 0;
+        }
         let key_h = unsafe { ref_from_raw(key)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1281,7 +1545,8 @@ pub unsafe extern "C" fn qrypton_aead_encrypt_file(
 }
 
 /// Decrypt a symmetric STREAM AEAD file in constant `O(chunk_size)` RAM.
-/// Removes any partial output file automatically on authentication or I/O error.
+/// Writes via an owner-only (`0600`) sibling temp file and atomically renames onto `output_path`
+/// only after full authentication succeeds (preserving any pre-existing file on error).
 ///
 /// # Safety
 /// `key`, `input_path`, and `output_path` (UTF-8 NUL-terminated) must be valid non-NULL pointers.
@@ -1295,6 +1560,10 @@ pub unsafe extern "C" fn qrypton_aead_decrypt_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if !out_bytes_processed.is_null() {
+            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+            *slot = 0;
+        }
         let key_h = unsafe { ref_from_raw(key)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
         unsafe {
@@ -1324,9 +1593,7 @@ pub unsafe extern "C" fn qrypton_seal(
     out_envelope: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_envelope.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_envelope)? };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
@@ -1352,9 +1619,7 @@ pub unsafe extern "C" fn qrypton_open(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_plaintext.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_plaintext)? };
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
         let env_s = unsafe { slice_from_raw(envelope, envelope_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1380,9 +1645,7 @@ pub unsafe extern "C" fn qrypton_seal_authenticated(
     out_envelope: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_envelope.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_envelope)? };
         let sk_h = unsafe { ref_from_raw(sender_sk)? };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
@@ -1410,9 +1673,7 @@ pub unsafe extern "C" fn qrypton_open_authenticated(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_plaintext.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_plaintext)? };
         let vk_s = unsafe { slice_from_raw(sender_vk, VERIFYING_KEY_LEN)? };
         let vk = QryptonVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
@@ -1440,9 +1701,7 @@ pub unsafe extern "C" fn qrypton_seal_stream(
     out_stream: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_stream.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_stream)? };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
@@ -1450,8 +1709,15 @@ pub unsafe extern "C" fn qrypton_seal_stream(
         let rng_h = unsafe { mut_from_raw(rng)? };
 
         let mut wire = Vec::new();
-        let _ = seal_stream(&pk, aad_s, chunk_size, &mut rng_h.0, &mut Cursor::new(pt), &mut wire)
-            .map_err(map_err)?;
+        let _ = seal_stream(
+            &pk,
+            aad_s,
+            chunk_size,
+            &mut rng_h.0,
+            &mut Cursor::new(pt),
+            &mut wire,
+        )
+        .map_err(map_err)?;
         unsafe { write_buffer(out_stream, QryptonBuffer::from_vec(wire, false)) }
     })
 }
@@ -1470,9 +1736,7 @@ pub unsafe extern "C" fn qrypton_open_stream(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_plaintext.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_plaintext)? };
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
         let st_s = unsafe { slice_from_raw(stream, stream_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1504,9 +1768,7 @@ pub unsafe extern "C" fn qrypton_seal_stream_authenticated(
     out_stream: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_stream.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_stream)? };
         let sk_h = unsafe { ref_from_raw(sender_sk)? };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
@@ -1544,9 +1806,7 @@ pub unsafe extern "C" fn qrypton_open_stream_authenticated(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_plaintext.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_plaintext)? };
         let vk_s = unsafe { slice_from_raw(sender_vk, VERIFYING_KEY_LEN)? };
         let vk = QryptonVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
@@ -1554,7 +1814,8 @@ pub unsafe extern "C" fn qrypton_open_stream_authenticated(
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
 
         let mut plain = Zeroizing::new(Vec::new());
-        let res = open_stream_authenticated(&vk, &sk_h.0, aad_s, &mut Cursor::new(st_s), &mut *plain);
+        let res =
+            open_stream_authenticated(&vk, &sk_h.0, aad_s, &mut Cursor::new(st_s), &mut *plain);
         if let Err(err) = res {
             return Err(map_err(err));
         }
@@ -1583,6 +1844,10 @@ pub unsafe extern "C" fn qrypton_seal_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if !out_bytes_processed.is_null() {
+            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+            *slot = 0;
+        }
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1596,7 +1861,8 @@ pub unsafe extern "C" fn qrypton_seal_file(
 }
 
 /// Open an anonymous streaming hybrid envelope file in constant `O(chunk_size)` RAM (`Suite 0x0003`).
-/// Removes any partial output file automatically on authentication or I/O error.
+/// Writes via an owner-only (`0600`) sibling temp file and atomically renames onto `output_path`
+/// only after full authentication succeeds (preserving any pre-existing file on error).
 ///
 /// # Safety
 /// `recipient_sk`, `input_path`, and `output_path` (UTF-8 NUL-terminated) must be valid.
@@ -1610,6 +1876,10 @@ pub unsafe extern "C" fn qrypton_open_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if !out_bytes_processed.is_null() {
+            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+            *slot = 0;
+        }
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
         unsafe {
@@ -1637,6 +1907,10 @@ pub unsafe extern "C" fn qrypton_seal_file_authenticated(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if !out_bytes_processed.is_null() {
+            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+            *slot = 0;
+        }
         let sk_h = unsafe { ref_from_raw(sender_sk)? };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
@@ -1651,7 +1925,8 @@ pub unsafe extern "C" fn qrypton_seal_file_authenticated(
 }
 
 /// Verify-before-Decrypt an authenticated streaming file in constant `O(chunk_size)` RAM (`Suite 0x0005`).
-/// Removes any partial output file automatically on verification, authentication, or I/O error.
+/// Writes via an owner-only (`0600`) sibling temp file and atomically renames onto `output_path`
+/// only after full verification & authentication succeed (preserving any pre-existing file on error).
 ///
 /// # Safety
 /// `sender_vk` (2624 B), `recipient_sk`, `input_path`, and `output_path` must be valid.
@@ -1666,6 +1941,10 @@ pub unsafe extern "C" fn qrypton_open_file_authenticated(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
+        if !out_bytes_processed.is_null() {
+            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
+            *slot = 0;
+        }
         let vk_s = unsafe { slice_from_raw(sender_vk, VERIFYING_KEY_LEN)? };
         let vk = QryptonVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
@@ -1696,7 +1975,8 @@ pub unsafe extern "C" fn qrypton_session_initiate(
     out_init: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_pending.is_null() || out_init.is_null() {
+        unsafe { init_out_handle(out_pending)? };
+        if out_init.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let pk_s = unsafe { slice_from_raw(responder_pk, PUBLIC_KEY_LEN)? };
@@ -1728,7 +2008,8 @@ pub unsafe extern "C" fn qrypton_session_respond(
     out_response: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_session.is_null() || out_response.is_null() {
+        unsafe { init_out_handle(out_session)? };
+        if out_response.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let sk_h = unsafe { ref_from_raw(responder_sk)? };
@@ -1738,8 +2019,7 @@ pub unsafe extern "C" fn qrypton_session_respond(
         let rng_h = unsafe { mut_from_raw(rng)? };
 
         let (session, resp) =
-            QryptonSession::respond(&sk_h.0, &parsed_init, ctx_s, &mut rng_h.0)
-                .map_err(map_err)?;
+            QryptonSession::respond(&sk_h.0, &parsed_init, ctx_s, &mut rng_h.0).map_err(map_err)?;
         let resp_bytes = resp.to_bytes();
         let resp_dst = unsafe { mut_slice_from_raw(out_response, HANDSHAKE_RESPONSE_LEN)? };
         resp_dst.copy_from_slice(&resp_bytes);
@@ -1758,9 +2038,7 @@ pub unsafe extern "C" fn qrypton_session_pending_finish(
     out_session: *mut *mut QryptonSessionHandle,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_session.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_handle(out_session)? };
         let slot = unsafe { mut_from_raw(pending_ptr)? };
         let raw_pending = *slot;
         if raw_pending.is_null() {
@@ -1806,7 +2084,8 @@ pub unsafe extern "C" fn qrypton_session_initiate_authenticated(
     out_init: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_pending.is_null() || out_init.is_null() {
+        unsafe { init_out_handle(out_pending)? };
+        if out_init.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let sig_sk_h = unsafe { ref_from_raw(initiator_sig_sk)? };
@@ -1817,14 +2096,9 @@ pub unsafe extern "C" fn qrypton_session_initiate_authenticated(
         let ctx_s = unsafe { slice_from_raw(context, context_len)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
 
-        let (pending, auth_init) = QryptonSession::initiate_authenticated(
-            &sig_sk_h.0,
-            &rvk,
-            &rpk,
-            ctx_s,
-            &mut rng_h.0,
-        )
-        .map_err(map_err)?;
+        let (pending, auth_init) =
+            QryptonSession::initiate_authenticated(&sig_sk_h.0, &rvk, &rpk, ctx_s, &mut rng_h.0)
+                .map_err(map_err)?;
         let init_bytes = auth_init.to_bytes();
         let init_dst = unsafe { mut_slice_from_raw(out_init, AUTH_HANDSHAKE_INIT_LEN)? };
         init_dst.copy_from_slice(&init_bytes);
@@ -1850,7 +2124,8 @@ pub unsafe extern "C" fn qrypton_session_respond_authenticated(
     out_response: *mut u8,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_session.is_null() || out_response.is_null() {
+        unsafe { init_out_handle(out_session)? };
+        if out_response.is_null() {
             return Err(QRYPTON_ERR_NULL_POINTER);
         }
         let rsig_h = unsafe { ref_from_raw(responder_sig_sk)? };
@@ -1890,9 +2165,7 @@ pub unsafe extern "C" fn qrypton_session_pending_auth_finish(
     out_session: *mut *mut QryptonSessionHandle,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_session.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_handle(out_session)? };
         let slot = unsafe { mut_from_raw(pending_ptr)? };
         let raw_pending = *slot;
         if raw_pending.is_null() {
@@ -1952,11 +2225,9 @@ pub unsafe extern "C" fn qrypton_session_epoch(
     out_epoch: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_epoch.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
-        let s = unsafe { ref_from_raw(session)? };
         let slot = unsafe { mut_from_raw(out_epoch)? };
+        *slot = 0;
+        let s = unsafe { ref_from_raw(session)? };
         *slot = s.0.epoch();
         Ok(())
     })
@@ -1976,9 +2247,7 @@ pub unsafe extern "C" fn qrypton_session_encrypt(
     out_wire: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_wire.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_wire)? };
         let s = unsafe { mut_from_raw(session)? };
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -2002,9 +2271,7 @@ pub unsafe extern "C" fn qrypton_session_ratchet_send(
     out_wire: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_wire.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_wire)? };
         let s = unsafe { mut_from_raw(session)? };
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -2028,9 +2295,7 @@ pub unsafe extern "C" fn qrypton_session_decrypt(
     out_plaintext: *mut QryptonBuffer,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if out_plaintext.is_null() {
-            return Err(QRYPTON_ERR_NULL_POINTER);
-        }
+        unsafe { init_out_buffer(out_plaintext)? };
         let s = unsafe { mut_from_raw(session)? };
         let wire_s = unsafe { slice_from_raw(wire, wire_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };

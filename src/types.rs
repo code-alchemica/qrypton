@@ -152,9 +152,8 @@ impl EnvelopeHeader {
     /// * [`QryptonError::UnsupportedSuite`] if suite ID is unknown.
     /// * [`QryptonError::LimitExceeded`] if `payload_len > MAX_ENVELOPE_PAYLOAD`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let arr: &[u8; ENVELOPE_HEADER_LEN] = bytes
-            .try_into()
-            .map_err(|_| QryptonError::InvalidLength)?;
+        let arr: &[u8; ENVELOPE_HEADER_LEN] =
+            bytes.try_into().map_err(|_| QryptonError::InvalidLength)?;
         let (magic, rest) = arr.split_at(4);
         if magic != QRYPTON_MAGIC {
             return Err(QryptonError::InvalidEncoding);
@@ -370,9 +369,7 @@ impl QryptonAeadKey {
     /// Returns [`QryptonError::InvalidLength`] if `slice.len() != 32`.
     pub fn try_from_slice(slice: &[u8]) -> Result<Self> {
         let mut key = SecretBytes::<KEY_LEN>::zeroed();
-        let arr: &[u8; KEY_LEN] = slice
-            .try_into()
-            .map_err(|_| QryptonError::InvalidLength)?;
+        let arr: &[u8; KEY_LEN] = slice.try_into().map_err(|_| QryptonError::InvalidLength)?;
         key.expose_mut().copy_from_slice(arr);
         Ok(Self(key))
     }
@@ -440,9 +437,7 @@ impl QryptonNonce {
     /// # Errors
     /// Returns [`QryptonError::InvalidLength`] if `slice.len() != 24`.
     pub fn try_from_slice(slice: &[u8]) -> Result<Self> {
-        let arr: [u8; NONCE_LEN] = slice
-            .try_into()
-            .map_err(|_| QryptonError::InvalidLength)?;
+        let arr: [u8; NONCE_LEN] = slice.try_into().map_err(|_| QryptonError::InvalidLength)?;
         Ok(Self(arr))
     }
 
@@ -636,9 +631,8 @@ impl fmt::Debug for QryptonCiphertext {
 
 /// Curve25519 prime field modulus `p = 2^255 - 19` in little-endian bytes.
 const CURVE25519_P: [u8; 32] = [
-    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0x7f,
+    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 ];
 
 /// All five canonical low-order Curve25519 u-coordinates (`< p`), little-endian.
@@ -686,7 +680,9 @@ pub(crate) fn validate_x25519_public_bytes(bytes: &[u8; 32]) -> Result<()> {
     // final borrow == 1 iff `bytes < CURVE25519_P`.
     let mut borrow: u16 = 0;
     for (&xi, &pi) in bytes.iter().zip(CURVE25519_P.iter()) {
-        let diff = u16::from(xi).wrapping_sub(u16::from(pi)).wrapping_sub(borrow);
+        let diff = u16::from(xi)
+            .wrapping_sub(u16::from(pi))
+            .wrapping_sub(borrow);
         borrow = (diff >> 15) & 1;
     }
     let is_canonical = Choice::from((borrow & 1) as u8);

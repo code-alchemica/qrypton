@@ -34,8 +34,7 @@ pub struct HardeningReport {
 /// operating system rejects the `setrlimit` call.
 #[cfg(feature = "rlimit")]
 pub fn disable_core_dumps() -> Result<()> {
-    rlimit::setrlimit(rlimit::Resource::CORE, 0, 0)
-        .map_err(|_| QryptonError::HardeningUnavailable)
+    rlimit::setrlimit(rlimit::Resource::CORE, 0, 0).map_err(|_| QryptonError::HardeningUnavailable)
 }
 
 /// Disable OS core dumps for the current process (`RLIMIT_CORE = 0`).
@@ -97,8 +96,8 @@ impl<const N: usize> LockedSecret<N> {
         let lock = if N == 0 {
             None
         } else {
-            let guard = region::lock(data.as_ptr(), N)
-                .map_err(|_| QryptonError::HardeningUnavailable)?;
+            let guard =
+                region::lock(data.as_ptr(), N).map_err(|_| QryptonError::HardeningUnavailable)?;
             Some(guard)
         };
         Ok(Self { data, _lock: lock })
@@ -142,9 +141,7 @@ impl<const N: usize> LockedSecret<N> {
     /// * [`QryptonError::InvalidLength`] if `slice.len() != N`.
     /// * [`QryptonError::HardeningUnavailable`] if OS page locking fails.
     pub fn try_from_slice(slice: &[u8]) -> Result<Self> {
-        let arr: &[u8; N] = slice
-            .try_into()
-            .map_err(|_| QryptonError::InvalidLength)?;
+        let arr: &[u8; N] = slice.try_into().map_err(|_| QryptonError::InvalidLength)?;
         let mut locked = Self::zeroed()?;
         locked.data.copy_from_slice(arr);
         Ok(locked)
