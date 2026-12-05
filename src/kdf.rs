@@ -90,11 +90,7 @@ fn hmac_sha3_512_parts(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; SHA3_512_D
 
     let mut ipad = Zeroizing::new([0x36u8; SHA3_512_BLOCK_LEN]);
     let mut opad = Zeroizing::new([0x5Cu8; SHA3_512_BLOCK_LEN]);
-    for ((i_dst, o_dst), &k_byte) in ipad
-        .iter_mut()
-        .zip(opad.iter_mut())
-        .zip(key_block.iter())
-    {
+    for ((i_dst, o_dst), &k_byte) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter()) {
         *i_dst ^= k_byte;
         *o_dst ^= k_byte;
     }
@@ -145,10 +141,7 @@ pub(crate) fn hkdf_expand(
         }
         let mut ipad = Zeroizing::new([0x36u8; SHA3_512_BLOCK_LEN]);
         let mut opad = Zeroizing::new([0x5Cu8; SHA3_512_BLOCK_LEN]);
-        for ((i_dst, o_dst), &k_byte) in ipad
-            .iter_mut()
-            .zip(opad.iter_mut())
-            .zip(key_block.iter())
+        for ((i_dst, o_dst), &k_byte) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter())
         {
             *i_dst ^= k_byte;
             *o_dst ^= k_byte;
@@ -171,9 +164,7 @@ pub(crate) fn hkdf_expand(
         let block_out = Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(outer.finalize()));
 
         let take = dst_chunk.len();
-        let src_slice = block_out
-            .get(..take)
-            .ok_or(QryptonError::CryptoFailure)?;
+        let src_slice = block_out.get(..take).ok_or(QryptonError::CryptoFailure)?;
         dst_chunk.copy_from_slice(src_slice);
         prev.copy_from_slice(block_out.as_slice());
     }
@@ -343,7 +334,12 @@ mod tests {
                 ref_kdf
                     .expand_multi_info(&info_parts, &mut reference)
                     .map_err(|_| QryptonError::CryptoFailure)?;
-                assert_eq!(ours, reference, "mismatch for salt_len={}, out_len={out_len}", salt.len());
+                assert_eq!(
+                    ours,
+                    reference,
+                    "mismatch for salt_len={}, out_len={out_len}",
+                    salt.len()
+                );
             }
         }
 

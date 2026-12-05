@@ -16,9 +16,7 @@
 use crate::error::{QryptonError, Result};
 use crate::kdf;
 use crate::rng::QryptonRng;
-use crate::types::{
-    CipherSuite, QryptonSharedSecret, SecretBytes, validate_x25519_public_bytes,
-};
+use crate::types::{CipherSuite, QryptonSharedSecret, SecretBytes, validate_x25519_public_bytes};
 use core::fmt;
 use ml_kem::{
     B32, Decapsulate, DecapsulationKey1024, EncapsulationKey1024, KeyExport, MlKem1024, Seed,
@@ -284,7 +282,9 @@ impl QryptonEphemeralSecret {
 
         // 2. Post-quantum ML-KEM-1024 encapsulation using Qrypton's health-tested randomness.
         let mut coin_arr = Zeroizing::new(B32::default());
-        coin_arr.as_mut_slice().copy_from_slice(self.mlkem_coin.expose());
+        coin_arr
+            .as_mut_slice()
+            .copy_from_slice(self.mlkem_coin.expose());
         let (ml_ct, mut ml_ss) = recipient.mlkem().encapsulate_deterministic(&coin_arr);
         let mut ml_ss_arr = Zeroizing::new([0u8; 32]);
         ml_ss_arr.copy_from_slice(ml_ss.as_slice());

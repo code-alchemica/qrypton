@@ -79,9 +79,7 @@ impl HealthTester {
                 self.apt_count = 1;
             } else {
                 let same = b.ct_eq(&self.apt_first);
-                self.apt_count = self
-                    .apt_count
-                    .saturating_add(u32::from(same.unwrap_u8()));
+                self.apt_count = self.apt_count.saturating_add(u32::from(same.unwrap_u8()));
             }
             fail |= self.apt_count.ct_gt(&(APT_CUTOFF - 1));
             self.apt_index = self.apt_index.saturating_add(1);
@@ -291,7 +289,10 @@ mod tests {
     #[test]
     fn rct_detects_stuck_source() {
         let mut ht = HealthTester::default();
-        assert_eq!(ht.feed(&[0xAA; RCT_CUTOFF as usize]), Err(QryptonError::EntropyFailure));
+        assert_eq!(
+            ht.feed(&[0xAA; RCT_CUTOFF as usize]),
+            Err(QryptonError::EntropyFailure)
+        );
         // Latched failure.
         assert_eq!(ht.feed(&[1, 2, 3]), Err(QryptonError::EntropyFailure));
     }

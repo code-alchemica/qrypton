@@ -184,9 +184,27 @@ int main(void) {
     assert(qrypton_seal_file_authenticated(sig_sk, kem_pk, p_in, p_enc, aad, sizeof(aad) - 1, 1024, rng, &n_enc) == QRYPTON_OK);
     assert(qrypton_open_file_authenticated(sig_vk, kem_sk, p_enc, p_dec, aad, sizeof(aad) - 1, &n_dec) == QRYPTON_OK);
     assert(n_dec == sizeof(msg) - 1);
-    /* Wrong AAD must fail and remove partial output file */
+    /* Wrong AAD must fail while preserving pre-existing `p_dec` untouched and never creating a new output file */
     assert(qrypton_open_file_authenticated(sig_vk, kem_sk, p_enc, p_dec, ctx, sizeof(ctx) - 1, &n_dec) == QRYPTON_ERR_VERIFICATION_FAILED);
-    assert(fopen(p_dec, "rb") == NULL);
+    assert(n_dec == 0);
+    FILE *check_pre = fopen(p_dec, "rb");
+    assert(check_pre != NULL);
+    fclose(check_pre);
+
+    const char *p_dec_new = "/tmp/qrypton_c11_dec_should_not_exist.bin";
+    remove(p_dec_new);
+    assert(qrypton_open_file_authenticated(sig_vk, kem_sk, p_enc, p_dec_new, ctx, sizeof(ctx) - 1, &n_dec) == QRYPTON_ERR_VERIFICATION_FAILED);
+    assert(fopen(p_dec_new, "rb") == NULL);
+
+    /* Uninitialized / poisoned out-buffer is deterministically reset to empty on error */
+    QryptonBuffer uninit_buf;
+    uninit_buf.data = (uint8_t *)(uintptr_t)0xDEADBEEF;
+    uninit_buf.len = 9999;
+    uninit_buf.cap = 9999;
+    uninit_buf.is_secret = 1;
+    assert(qrypton_open(kem_sk, msg, sizeof(msg) - 1, aad, sizeof(aad) - 1, &uninit_buf) != QRYPTON_OK);
+    assert(uninit_buf.data == NULL && uninit_buf.len == 0 && uninit_buf.cap == 0 && uninit_buf.is_secret == 0);
+    qrypton_buffer_free(&uninit_buf);
 
     QryptonAeadKeyHandle *f_key = NULL;
     assert(qrypton_aead_key_generate(rng, &f_key) == QRYPTON_OK);

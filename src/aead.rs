@@ -30,8 +30,8 @@ use crate::error::{QryptonError, Result};
 use crate::kdf;
 use crate::rng::QryptonRng;
 use crate::types::{
-    AEAD_TAG_LEN, COMMIT_TAG_LEN, CipherSuite, MAX_ENVELOPE_PAYLOAD, MIN_CIPHERTEXT_LEN,
-    NONCE_LEN, QRYPTON_MAGIC, QRYPTON_VERSION, QryptonAeadKey, QryptonCiphertext, QryptonNonce,
+    AEAD_TAG_LEN, COMMIT_TAG_LEN, CipherSuite, MAX_ENVELOPE_PAYLOAD, MIN_CIPHERTEXT_LEN, NONCE_LEN,
+    QRYPTON_MAGIC, QRYPTON_VERSION, QryptonAeadKey, QryptonCiphertext, QryptonNonce,
     QryptonPlaintext, SecretBytes,
 };
 use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305};
@@ -232,9 +232,8 @@ impl StreamHeader {
     /// * [`QryptonError::UnsupportedVersion`] if version != `0x01`.
     /// * [`QryptonError::UnsupportedSuite`] if suite != [`CipherSuite::HybridStream`].
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let arr: &[u8; STREAM_HEADER_LEN] = bytes
-            .try_into()
-            .map_err(|_| QryptonError::InvalidLength)?;
+        let arr: &[u8; STREAM_HEADER_LEN] =
+            bytes.try_into().map_err(|_| QryptonError::InvalidLength)?;
         let (magic, rest) = arr.split_at(4);
         if magic != QRYPTON_MAGIC {
             return Err(QryptonError::InvalidEncoding);
@@ -436,9 +435,7 @@ impl StreamEncryptor {
         let ct_bytes = ct.to_bytes();
         let ct_len = u32::try_from(ct_bytes.len()).map_err(|_| QryptonError::LimitExceeded)?;
 
-        let mut frame = Vec::with_capacity(
-            STREAM_CHUNK_PREFIX_LEN.saturating_add(ct_bytes.len()),
-        );
+        let mut frame = Vec::with_capacity(STREAM_CHUNK_PREFIX_LEN.saturating_add(ct_bytes.len()));
         frame.push(u8::from(is_final));
         frame.extend_from_slice(&ct_len.to_be_bytes());
         frame.extend_from_slice(&ct_bytes);
@@ -458,17 +455,26 @@ impl fmt::Debug for StreamEncryptor {
 
 impl ZeroizeOnDrop for StreamEncryptor {}
 
+/// Internal lifecycle state of a [`StreamDecryptor`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StreamState {
+    Active,
+    Completed,
+    Poisoned,
+}
+
 /// Stateful incremental STREAM decryptor.
 ///
 /// Enforces strict chunk ordering, rejects any chunk after the authenticated final block,
-/// and requires [`StreamDecryptor::finish`] to confirm the stream was not truncated.
+/// poisons permanently on any authentication failure, and requires [`StreamDecryptor::finish`]
+/// to confirm the stream terminated cleanly with an authenticated final chunk.
 pub struct StreamDecryptor {
     chain_key: SecretBytes<32>,
     header_bytes: [u8; STREAM_HEADER_LEN],
     aad_hash: [u8; 32],
     chunk_size: u32,
     chunk_index: u64,
-    finished: bool,
+    state: StreamState,
 }
 
 impl StreamDecryptor {
@@ -476,11 +482,7 @@ impl StreamDecryptor {
     ///
     /// # Errors
     /// See [`StreamHeader::decode`].
-    pub fn new(
-        key: &QryptonAeadKey,
-        header_bytes: &[u8],
-        aad: &[u8],
-    ) -> Result<Self> {
+    pub fn new(key: &QryptonAeadKey, header_bytes: &[u8], aad: &[u8]) -> Result<Self> {
         let header = StreamHeader::decode(header_bytes)?;
         let hdr_arr: [u8; STREAM_HEADER_LEN] = header_bytes
             .try_into()
@@ -494,7 +496,7 @@ impl StreamDecryptor {
             aad_hash,
             chunk_size: header.chunk_size,
             chunk_index: 0,
-            finished: false,
+            state: StreamState::Active,
         })
     }
 
@@ -521,7 +523,7 @@ impl StreamDecryptor {
     /// * [`QryptonError::InvalidLength`] or [`QryptonError::InvalidEncoding`] on malformed frame.
     /// * [`QryptonError::AuthenticationFailed`] if authentication, ordering, or final-flag binding fails.
     pub fn decrypt_next(&mut self, frame: &[u8]) -> Result<(QryptonPlaintext, bool)> {
-        if self.finished {
+        if self.state != StreamState::Active {
             return Err(QryptonError::InvalidState);
         }
         if frame.len() < STREAM_CHUNK_PREFIX_LEN {
@@ -561,29 +563,37 @@ impl StreamDecryptor {
         )?;
 
         // Verify the chunk's wire nonce matches the ratcheted chunk_nonce in constant time.
-        let nonce_ok = ct.nonce().as_slice().ct_eq(expected_nonce.as_bytes().as_slice());
+        let nonce_ok = ct
+            .nonce()
+            .as_slice()
+            .ct_eq(expected_nonce.as_bytes().as_slice());
         let dec_res = decrypt(&chunk_key, &ct, &chunk_aad);
 
         match (bool::from(nonce_ok), dec_res) {
             (true, Ok(pt)) => {
                 if pt.len() > self.chunk_size as usize {
-                    self.finished = true;
+                    self.state = StreamState::Poisoned;
                     self.chain_key.zeroize();
                     return Err(QryptonError::AuthenticationFailed);
                 }
-                self.chunk_index = self
-                    .chunk_index
-                    .checked_add(1)
-                    .ok_or(QryptonError::LimitExceeded)?;
+                match self.chunk_index.checked_add(1) {
+                    Some(next_idx) => self.chunk_index = next_idx,
+                    None => {
+                        self.state = StreamState::Poisoned;
+                        self.chain_key.zeroize();
+                        return Err(QryptonError::LimitExceeded);
+                    }
+                }
                 if is_final {
-                    self.finished = true;
+                    self.state = StreamState::Completed;
                     self.chain_key.zeroize();
                 }
                 Ok((pt, is_final))
             }
             _ => {
-                // Poison the stream on any auth failure.
-                self.finished = true;
+                // Permanently poison the stream on any authentication failure so neither
+                // `decrypt_next` nor `finish` can ever succeed afterwards.
+                self.state = StreamState::Poisoned;
                 self.chain_key.zeroize();
                 Err(QryptonError::AuthenticationFailed)
             }
@@ -593,14 +603,15 @@ impl StreamDecryptor {
     /// Verify that the stream terminated cleanly with an authenticated final chunk.
     ///
     /// # Errors
-    /// Returns [`QryptonError::InvalidState`] if the stream was truncated before its final chunk.
+    /// * [`QryptonError::AuthenticationFailed`] if the stream was poisoned by a prior error.
+    /// * [`QryptonError::InvalidState`] if the stream was truncated before its final chunk.
     pub fn finish(mut self) -> Result<()> {
-        let done = self.finished;
+        let state = self.state;
         self.chain_key.zeroize();
-        if done {
-            Ok(())
-        } else {
-            Err(QryptonError::InvalidState)
+        match state {
+            StreamState::Completed => Ok(()),
+            StreamState::Poisoned => Err(QryptonError::AuthenticationFailed),
+            StreamState::Active => Err(QryptonError::InvalidState),
         }
     }
 }
@@ -609,8 +620,8 @@ impl fmt::Debug for StreamDecryptor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "StreamDecryptor(chunk_index={}, finished={}, [REDACTED])",
-            self.chunk_index, self.finished
+            "StreamDecryptor(chunk_index={}, state={:?}, [REDACTED])",
+            self.chunk_index, self.state
         )
     }
 }
@@ -687,9 +698,13 @@ pub fn decrypt_stream<R: Read, W: Write>(
     writer: &mut W,
 ) -> Result<u64> {
     let mut hdr = [0u8; STREAM_HEADER_LEN];
-    reader
-        .read_exact(&mut hdr)
-        .map_err(|_| QryptonError::InvalidLength)?;
+    reader.read_exact(&mut hdr).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            QryptonError::InvalidLength
+        } else {
+            QryptonError::Io
+        }
+    })?;
     let mut dec = StreamDecryptor::new(key, &hdr, aad)?;
 
     let mut total: u64 = 0;
@@ -719,9 +734,13 @@ pub fn decrypt_stream<R: Read, W: Write>(
         let mut frame = vec![0u8; STREAM_CHUNK_PREFIX_LEN.saturating_add(ct_len)];
         let (p_dst, ct_dst) = frame.split_at_mut(STREAM_CHUNK_PREFIX_LEN);
         p_dst.copy_from_slice(&prefix);
-        reader
-            .read_exact(ct_dst)
-            .map_err(|_| QryptonError::InvalidLength)?;
+        reader.read_exact(ct_dst).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                QryptonError::InvalidLength
+            } else {
+                QryptonError::Io
+            }
+        })?;
 
         let (pt, is_final) = dec.decrypt_next(&frame)?;
         writer.write_all(pt.as_slice())?;
@@ -730,9 +749,9 @@ pub fn decrypt_stream<R: Read, W: Write>(
             .ok_or(QryptonError::LimitExceeded)?;
 
         if is_final {
-            // Strictly forbid trailing bytes after the authenticated final chunk.
+            // Strictly forbid trailing bytes after the authenticated final chunk (`EINTR`-safe).
             let mut extra = [0u8; 1];
-            let n = reader.read(&mut extra)?;
+            let n = read_chunk_exact_or_eof(reader, &mut extra)?;
             if n != 0 {
                 return Err(QryptonError::InvalidLength);
             }
@@ -820,12 +839,7 @@ mod tests {
         assert_eq!(n_enc, payload.len() as u64);
 
         let mut decrypted = Vec::new();
-        let n_dec = decrypt_stream(
-            &key,
-            aad,
-            &mut Cursor::new(&encrypted),
-            &mut decrypted,
-        )?;
+        let n_dec = decrypt_stream(&key, aad, &mut Cursor::new(&encrypted), &mut decrypted)?;
         assert_eq!(n_dec, payload.len() as u64);
         assert_eq!(decrypted, payload);
 

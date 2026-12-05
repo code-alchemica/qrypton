@@ -34,8 +34,8 @@ use crate::kem::{
 use crate::rng::QryptonRng;
 use crate::sig::{QryptonSignature, QryptonSigningKey, QryptonVerifyingKey, SIGNATURE_LEN};
 use crate::types::{
-    CipherSuite, ENVELOPE_HEADER_LEN, EnvelopeHeader, NONCE_LEN, QryptonAeadKey,
-    QryptonCiphertext, QryptonNonce, QryptonPlaintext, QryptonSharedSecret, SecretBytes,
+    CipherSuite, ENVELOPE_HEADER_LEN, EnvelopeHeader, NONCE_LEN, QryptonAeadKey, QryptonCiphertext,
+    QryptonNonce, QryptonPlaintext, QryptonSharedSecret, SecretBytes,
 };
 use core::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -474,9 +474,7 @@ impl QryptonSession {
         // Advance and immediately zeroize old sending chain key (per-message PFS).
         self.send_chain.zeroize();
         self.send_chain = next_chain;
-        self.send_counter = counter
-            .checked_add(1)
-            .ok_or(QryptonError::LimitExceeded)?;
+        self.send_counter = counter.checked_add(1).ok_or(QryptonError::LimitExceeded)?;
 
         let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN.saturating_add(payload_len));
         wire.extend_from_slice(&hdr_bytes);
@@ -631,14 +629,15 @@ impl QryptonSession {
                     aad,
                 ]);
 
-                if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                let nonce_ok = subtle::ConstantTimeEq::ct_eq(
                     ct.nonce().as_slice(),
                     expected_nonce.as_bytes().as_slice(),
-                )) {
-                    return Err(QryptonError::AuthenticationFailed);
-                }
-
-                let pt = aead::decrypt(&msg_key, &ct, &bound_aad)?;
+                );
+                let dec_res = aead::decrypt(&msg_key, &ct, &bound_aad);
+                let pt = match (bool::from(nonce_ok), dec_res) {
+                    (true, Ok(pt)) => pt,
+                    _ => return Err(QryptonError::AuthenticationFailed),
+                };
 
                 // Commit atomically only after full authentication.
                 self.recv_chain.zeroize();
@@ -694,14 +693,15 @@ impl QryptonSession {
                     aad,
                 ]);
 
-                if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                let nonce_ok = subtle::ConstantTimeEq::ct_eq(
                     ct.nonce().as_slice(),
                     expected_nonce.as_bytes().as_slice(),
-                )) {
-                    return Err(QryptonError::AuthenticationFailed);
-                }
-
-                let pt = aead::decrypt(&msg_key, &ct, &bound_aad)?;
+                );
+                let dec_res = aead::decrypt(&msg_key, &ct, &bound_aad);
+                let pt = match (bool::from(nonce_ok), dec_res) {
+                    (true, Ok(pt)) => pt,
+                    _ => return Err(QryptonError::AuthenticationFailed),
+                };
 
                 // Commit rotated epoch atomically only after full authentication.
                 self.root_key.zeroize();
@@ -767,7 +767,10 @@ impl AuthenticatedHandshakeInit {
 
 impl fmt::Debug for AuthenticatedHandshakeInit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "AuthenticatedHandshakeInit({AUTH_HANDSHAKE_INIT_LEN} bytes)")
+        write!(
+            f,
+            "AuthenticatedHandshakeInit({AUTH_HANDSHAKE_INIT_LEN} bytes)"
+        )
     }
 }
 
@@ -799,7 +802,10 @@ impl AuthenticatedHandshakeResponse {
         let (resp_slice, sig_slice) = bytes.split_at(HANDSHAKE_RESPONSE_LEN);
         let response = HandshakeResponse::from_bytes(resp_slice)?;
         let signature = QryptonSignature::from_bytes(sig_slice)?;
-        Ok(Self { response, signature })
+        Ok(Self {
+            response,
+            signature,
+        })
     }
 }
 
@@ -960,7 +966,13 @@ impl QryptonSession {
         ]);
         let signature = responder_sig_sk.sign(&resp_transcript, AUTH_HS_SIG_CTX, rng)?;
 
-        Ok((session, AuthenticatedHandshakeResponse { response, signature }))
+        Ok((
+            session,
+            AuthenticatedHandshakeResponse {
+                response,
+                signature,
+            },
+        ))
     }
 }
 
@@ -987,14 +999,23 @@ mod tests {
         let m2 = alice.encrypt_message(b"hello bob #1", b"aad-1")?;
         let r1 = bob.encrypt_message(b"hello alice #0", b"aad-r")?;
 
-        assert_eq!(bob.decrypt_message(&m1, b"aad-0")?.as_slice(), b"hello bob #0");
+        assert_eq!(
+            bob.decrypt_message(&m1, b"aad-0")?.as_slice(),
+            b"hello bob #0"
+        );
         // Replay of m1 must fail without corrupting session state!
         assert_eq!(
             bob.decrypt_message(&m1, b"aad-0").err(),
             Some(QryptonError::AuthenticationFailed)
         );
-        assert_eq!(bob.decrypt_message(&m2, b"aad-1")?.as_slice(), b"hello bob #1");
-        assert_eq!(alice.decrypt_message(&r1, b"aad-r")?.as_slice(), b"hello alice #0");
+        assert_eq!(
+            bob.decrypt_message(&m2, b"aad-1")?.as_slice(),
+            b"hello bob #1"
+        );
+        assert_eq!(
+            alice.decrypt_message(&r1, b"aad-r")?.as_slice(),
+            b"hello alice #0"
+        );
 
         // 3. PQ KEM ratchet step from Alice -> Bob (epoch 1).
         let rat1 = alice.ratchet_send(b"post-compromise msg", b"e1", &mut rng)?;
