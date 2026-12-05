@@ -26,7 +26,7 @@ use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Keypair as MlKeypair, MlDsa87, Seed as MlSeed,
     Signature as MlSignature, SigningKey as MlSigningKey, VerifyingKey as MlVerifyingKey,
 };
-use subtle::Choice;
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Raw Ed25519 verifying key size (bytes).
@@ -93,9 +93,23 @@ pub struct QryptonVerifyingKey {
     fingerprint: [u8; 32],
 }
 
+impl ConstantTimeEq for QryptonVerifyingKey {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.ed25519
+            .as_bytes()
+            .as_slice()
+            .ct_eq(other.ed25519.as_bytes().as_slice())
+            & self
+                .mldsa
+                .encode()
+                .as_slice()
+                .ct_eq(other.mldsa.encode().as_slice())
+    }
+}
+
 impl PartialEq for QryptonVerifyingKey {
     fn eq(&self, other: &Self) -> bool {
-        self.ed25519 == other.ed25519 && self.mldsa == other.mldsa
+        bool::from(self.ct_eq(other))
     }
 }
 
@@ -381,10 +395,23 @@ impl ZeroizeOnDrop for QryptonSigningKey {}
 /// [`QryptonVerifyingKey::verify`] so that malformed Ed25519 and malformed ML-DSA-87
 /// signatures both go through the unified non-short-circuiting AND path and return
 /// the identical opaque [`QryptonError::VerificationFailed`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct QryptonSignature {
     ed25519: [u8; ED25519_SIG_LEN],
     mldsa: Box<[u8; ML_DSA_87_SIG_LEN]>,
+}
+
+impl ConstantTimeEq for QryptonSignature {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.ed25519.as_slice().ct_eq(other.ed25519.as_slice())
+            & self.mldsa.as_slice().ct_eq(other.mldsa.as_slice())
+    }
+}
+
+impl PartialEq for QryptonSignature {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.ct_eq(other))
+    }
 }
 
 impl QryptonSignature {

@@ -29,7 +29,9 @@ use qrypton::{
     open, open_authenticated, open_stream, open_stream_authenticated, seal, seal_authenticated,
     seal_stream, seal_stream_authenticated,
 };
+use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Cursor, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -438,7 +440,8 @@ impl Drop for TempFileGuard {
 }
 
 /// Create an exclusive (`O_CREAT | O_EXCL`), owner-only (`0600` on Unix) sibling temp file
-/// in `out_path`'s parent directory so unauthenticated plaintext never touches `out_path`.
+/// in `out_path`'s parent directory with an OS-CSPRNG-keyed unpredictable suffix so neither
+/// unauthenticated plaintext leaks nor `/tmp` filename pre-squatting can occur.
 fn create_secure_sibling_temp(out_path: &Path) -> Result<(PathBuf, File), QryptonStatus> {
     let parent = match out_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -450,7 +453,12 @@ fn create_secure_sibling_temp(out_path: &Path) -> Result<(PathBuf, File), Qrypto
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let candidate = parent.join(format!(".qrypton-tmp-{pid:x}-{seq:x}-{nanos:x}"));
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_u64(seq);
+        hasher.write_u128(nanos);
+        let rand_tag = hasher.finish();
+        let candidate = parent.join(format!(".qrypton-tmp-{pid:x}-{seq:x}-{rand_tag:016x}"));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]

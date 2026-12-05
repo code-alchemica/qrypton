@@ -385,6 +385,20 @@ impl QryptonAeadKey {
     pub fn ct_eq(&self, other: &Self) -> Choice {
         self.0.ct_eq(&other.0)
     }
+
+    /// Derive arbitrary domain-separated subkey material into `out` via zeroizing HKDF-SHA3-512.
+    ///
+    /// # Errors
+    /// Returns [`QryptonError::CryptoFailure`] (after wiping `out`) if `out.len() > 255 * 64`
+    /// (`16,320` bytes).
+    pub fn derive_subkey(&self, label: &[u8], out: &mut [u8]) -> Result<()> {
+        crate::kdf::hkdf(
+            b"QRYPTON-AEAD-SUBKEY-TREE-v1",
+            self.as_bytes(),
+            &[b"QRYPTON-AEAD-SUBKEY-TREE-v1/expand", label],
+            out,
+        )
+    }
 }
 
 impl ConstantTimeEq for QryptonAeadKey {
@@ -488,6 +502,12 @@ impl QryptonPlaintext {
         self.0.as_slice()
     }
 
+    /// Borrow the decrypted bytes (alias for [`QryptonPlaintext::as_slice`]).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
     /// Length of the decrypted plaintext in bytes.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -527,6 +547,12 @@ impl Zeroize for QryptonPlaintext {
 
 impl ZeroizeOnDrop for QryptonPlaintext {}
 
+impl ConstantTimeEq for QryptonPlaintext {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.as_slice().ct_eq(other.as_slice())
+    }
+}
+
 /// Authenticated, key-committing AEAD ciphertext produced by [`crate::aead::encrypt`].
 ///
 /// Wire layout (`to_bytes` / `from_bytes`):
@@ -535,11 +561,28 @@ impl ZeroizeOnDrop for QryptonPlaintext {}
 /// [24..56]  commit_tag  (256-bit SHA3-256 CMT-4 key+nonce+AAD commitment tag)
 /// [56..]    body        (ciphertext || 16-byte Poly1305 authentication tag)
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct QryptonCiphertext {
     nonce: [u8; NONCE_LEN],
     commit_tag: [u8; COMMIT_TAG_LEN],
     body: Vec<u8>,
+}
+
+impl ConstantTimeEq for QryptonCiphertext {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.nonce.as_slice().ct_eq(other.nonce.as_slice())
+            & self
+                .commit_tag
+                .as_slice()
+                .ct_eq(other.commit_tag.as_slice())
+            & self.body.as_slice().ct_eq(other.body.as_slice())
+    }
+}
+
+impl PartialEq for QryptonCiphertext {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.ct_eq(other))
+    }
 }
 
 impl QryptonCiphertext {

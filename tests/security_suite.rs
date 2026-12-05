@@ -1834,3 +1834,150 @@ fn slh_dsa_256f_and_256s_adversarial_security() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn cmt4_aead_commit_vs_poly1305_rejection_symmetry_and_subkey_kdf() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let key = QryptonAeadKey::generate(&mut rng)?;
+    let aad = b"cmt4-constant-time-rejection";
+    let payload = vec![0x3Cu8; 16_384];
+
+    let ct = aead::encrypt(&key, QryptonNonce::generate(&mut rng)?, &payload, aad)?;
+    let wire = ct.to_bytes();
+
+    // Flip 1 bit in `commit_tag` (offset NONCE_LEN + 7) vs 1 bit in `Poly1305 tag` (last byte).
+    let mut bad_commit_wire = wire.clone();
+    if let Some(b) = bad_commit_wire.get_mut(NONCE_LEN + 7) {
+        *b ^= 0x01;
+    }
+    let bad_commit_ct = QryptonCiphertext::from_bytes(&bad_commit_wire)?;
+
+    let mut bad_poly_wire = wire;
+    if let Some(b) = bad_poly_wire.last_mut() {
+        *b ^= 0x01;
+    }
+    let bad_poly_ct = QryptonCiphertext::from_bytes(&bad_poly_wire)?;
+
+    // Both must fail with the identical AuthenticationFailed error.
+    assert_eq!(
+        aead::decrypt(&key, &bad_commit_ct, aad).err(),
+        Some(QryptonError::AuthenticationFailed)
+    );
+    assert_eq!(
+        aead::decrypt(&key, &bad_poly_ct, aad).err(),
+        Some(QryptonError::AuthenticationFailed)
+    );
+
+    // Interleaved A/B/B/A timing sanity over 16 KiB payload (where skipping ChaCha20 XOR
+    // matches on both paths because wire `commit_tag` is bound into `subkey` and `bound_aad`).
+    let mut commit_ns = Vec::with_capacity(200);
+    let mut poly_ns = Vec::with_capacity(200);
+    for step in 0..200usize {
+        if step % 2 == 0 {
+            let t0 = std::time::Instant::now();
+            let _ = aead::decrypt(&key, &bad_commit_ct, aad);
+            commit_ns.push(t0.elapsed().as_nanos());
+            let t1 = std::time::Instant::now();
+            let _ = aead::decrypt(&key, &bad_poly_ct, aad);
+            poly_ns.push(t1.elapsed().as_nanos());
+        } else {
+            let t1 = std::time::Instant::now();
+            let _ = aead::decrypt(&key, &bad_poly_ct, aad);
+            poly_ns.push(t1.elapsed().as_nanos());
+            let t0 = std::time::Instant::now();
+            let _ = aead::decrypt(&key, &bad_commit_ct, aad);
+            commit_ns.push(t0.elapsed().as_nanos());
+        }
+    }
+    commit_ns.sort_unstable();
+    poly_ns.sort_unstable();
+    let med_c = commit_ns.get(100).copied().unwrap_or(1).max(1) as f64;
+    let med_p = poly_ns.get(100).copied().unwrap_or(1).max(1) as f64;
+    let ratio = med_c / med_p;
+    assert!(
+        (0.65..=1.50).contains(&ratio),
+        "unexpected CMT-4 commit vs Poly1305 rejection timing ratio on 16 KiB: {ratio:.3}"
+    );
+
+    // QryptonAeadKey::derive_subkey domain separation, max OKM (16,320 B), and overflow wipe.
+    let mut k_a = [0u8; 32];
+    let mut k_b = [0u8; 32];
+    key.derive_subkey(b"vault/enc", &mut k_a)?;
+    key.derive_subkey(b"vault/mac", &mut k_b)?;
+    assert_ne!(k_a, k_b);
+    assert!(k_a.iter().any(|&b| b != 0));
+
+    let mut max_sub = vec![0u8; 255 * 64];
+    key.derive_subkey(b"max-okm", &mut max_sub)?;
+    assert!(max_sub.iter().any(|&b| b != 0));
+
+    let mut over_sub = vec![0xAAu8; 255 * 64 + 1];
+    assert_eq!(
+        key.derive_subkey(b"over-okm", &mut over_sub).err(),
+        Some(QryptonError::CryptoFailure)
+    );
+    assert!(over_sub.iter().all(|&b| b == 0));
+    Ok(())
+}
+
+#[test]
+fn constant_time_equality_across_keys_ciphertexts_signatures_and_plaintexts() -> Result<()> {
+    use subtle::ConstantTimeEq;
+
+    let mut rng = QryptonRng::new()?;
+    let (_kem_sk1, kem_pk1) = kem::generate_keypair(&mut rng)?;
+    let (_kem_sk2, kem_pk2) = kem::generate_keypair(&mut rng)?;
+    let (sig_sk1, sig_vk1) = sig::generate_keypair(&mut rng)?;
+    let (_sig_sk2, sig_vk2) = sig::generate_keypair(&mut rng)?;
+
+    assert!(bool::from(kem_pk1.ct_eq(&kem_pk1.clone())));
+    assert!(!bool::from(kem_pk1.ct_eq(&kem_pk2)));
+    assert_eq!(kem_pk1, kem_pk1.clone());
+    assert_ne!(kem_pk1, kem_pk2);
+
+    assert!(bool::from(sig_vk1.ct_eq(&sig_vk1.clone())));
+    assert!(!bool::from(sig_vk1.ct_eq(&sig_vk2)));
+    assert_eq!(sig_vk1, sig_vk1.clone());
+    assert_ne!(sig_vk1, sig_vk2);
+
+    let (kct1, _) = kem::encapsulate(&kem_pk1, &mut rng)?;
+    let (kct2, _) = kem::encapsulate(&kem_pk1, &mut rng)?;
+    assert!(bool::from(kct1.ct_eq(&kct1.clone())));
+    assert!(!bool::from(kct1.ct_eq(&kct2)));
+    assert_ne!(kct1, kct2);
+
+    let sig1 = sig_sk1.sign(b"ct-eq-msg", b"ctx", &mut rng)?;
+    let mut sig_mut_bytes = sig1.to_bytes();
+    if let Some(b) = sig_mut_bytes.last_mut() {
+        *b ^= 0x01;
+    }
+    let sig_mut = QryptonSignature::from_bytes(&sig_mut_bytes)?;
+    assert!(bool::from(sig1.ct_eq(&sig1.clone())));
+    assert!(!bool::from(sig1.ct_eq(&sig_mut)));
+    assert_eq!(sig1, sig1.clone());
+    assert_ne!(sig1, sig_mut);
+
+    let aead_key = QryptonAeadKey::generate(&mut rng)?;
+    let act1 = aead::encrypt(
+        &aead_key,
+        QryptonNonce::generate(&mut rng)?,
+        b"secret",
+        b"aad",
+    )?;
+    let act2 = aead::encrypt(
+        &aead_key,
+        QryptonNonce::generate(&mut rng)?,
+        b"secret",
+        b"aad",
+    )?;
+    assert!(bool::from(act1.ct_eq(&act1.clone())));
+    assert!(!bool::from(act1.ct_eq(&act2)));
+    assert_eq!(act1, act1.clone());
+    assert_ne!(act1, act2);
+
+    let pt1 = aead::decrypt(&aead_key, &act1, b"aad")?;
+    let pt2 = aead::decrypt(&aead_key, &act2, b"aad")?;
+    assert_eq!(pt1.as_bytes(), b"secret");
+    assert!(bool::from(pt1.ct_eq(&pt2)));
+    Ok(())
+}
