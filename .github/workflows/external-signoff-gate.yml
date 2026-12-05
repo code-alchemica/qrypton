@@ -7,7 +7,7 @@ on:
 permissions:
   issues: write
   statuses: write
-  pull-requests: read
+  pull-requests: write
 
 jobs:
   require-external-signoff:
