@@ -25,64 +25,63 @@ jobs:
             const headSha = pr.head.sha;
             const prNumber = pr.number;
             const configuredPortal = process.env.PORTAL_URL?.trim();
-            if (!configuredPortal) {
-              await github.rest.repos.createCommitStatus({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                sha: headSha,
-                state: 'error',
-                context: 'qrypton/external-web-signoff',
-                description: 'QRYPTON_SIGNOFF_WEB_URL repository variable is not configured',
-              });
-              core.setFailed('QRYPTON_SIGNOFF_WEB_URL must be configured before the protected-branch sign-off gate can pass.');
-              return;
-            }
-            let portalBase;
-            try {
-              const parsed = new URL(configuredPortal);
-              if (parsed.protocol !== 'https:') {
-                throw new Error('portal URL must use HTTPS');
+            let signUrl = null;
+            if (configuredPortal) {
+              try {
+                const parsed = new URL(configuredPortal);
+                if (parsed.protocol !== 'https:') {
+                  throw new Error('portal URL must use HTTPS');
+                }
+                const portalBase = parsed.toString().replace(/\/+$/, '');
+                signUrl = `${portalBase}/pr/${prNumber}?sha=${headSha}`;
+              } catch (error) {
+                await github.rest.repos.createCommitStatus({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  sha: headSha,
+                  state: 'error',
+                  context: 'qrypton/external-web-signoff',
+                  description: 'QRYPTON_SIGNOFF_WEB_URL must be a valid HTTPS URL',
+                });
+                core.setFailed(`Invalid QRYPTON_SIGNOFF_WEB_URL: ${error.message}`);
+                return;
               }
-              portalBase = parsed.toString().replace(/\/+$/, '');
-            } catch (error) {
-              await github.rest.repos.createCommitStatus({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                sha: headSha,
-                state: 'error',
-                context: 'qrypton/external-web-signoff',
-                description: 'QRYPTON_SIGNOFF_WEB_URL must be a valid HTTPS URL',
-              });
-              core.setFailed(`Invalid QRYPTON_SIGNOFF_WEB_URL: ${error.message}`);
-              return;
             }
-            const signUrl = `${portalBase}/pr/${prNumber}?sha=${headSha}`;
 
-            await github.rest.repos.createCommitStatus({
+            const statusPayload = {
               owner: context.repo.owner,
               repo: context.repo.repo,
               sha: headSha,
               state: 'pending',
               context: 'qrypton/external-web-signoff',
-              description: 'Awaiting Qrypton Post-Quantum collaborator sign-off on external web',
-              target_url: signUrl,
-            });
+              description: signUrl
+                ? 'Awaiting Qrypton Post-Quantum collaborator sign-off on external web'
+                : 'Awaiting Qrypton Post-Quantum collaborator sign-off (set QRYPTON_SIGNOFF_WEB_URL for portal link)',
+            };
+            if (signUrl) {
+              statusPayload.target_url = signUrl;
+            }
+            await github.rest.repos.createCommitStatus(statusPayload);
+
+            const portalRow = signUrl
+              ? '| **External Sign-Off Portal** | [Open PR #' + prNumber + ' on External Web Portal](' + signUrl + ') |'
+              : '| **External Sign-Off Portal** | Not configured (`QRYPTON_SIGNOFF_WEB_URL` HTTPS variable unset) |';
 
             const marker = '<!-- qrypton-external-signoff-gate -->';
             const body = [
               marker,
               '### Qrypton External Web Sign-Off Required',
               '',
-              'This Pull Request targets protected branch `main` (Ruleset `#28723086`) and **cannot be merged** until an authorized collaborator signs commit `' + headSha + '` on the external Qrypton Sign-Off Web Portal.',
+              'This Pull Request targets protected branch `main` (Ruleset `#28723086`) and **cannot be merged** until an authorized collaborator signs commit `' + headSha + '` via the Qrypton Sign-Off gate.',
               '',
               '| Requirement | Value |',
               '| :--- | :--- |',
               '| **Required Status Check** | `qrypton/external-web-signoff` (`pending`) |',
               '| **Commit SHA Bound** | `' + headSha + '` |',
               '| **Signature Algorithm** | Qrypton Hybrid Signature (`Ed25519 + FIPS 204 ML-DSA-87`) |',
-              '| **External Sign-Off Portal** | [Open PR #' + prNumber + ' on External Web Portal](' + signUrl + ') |',
+              portalRow,
               '',
-              '> Configure your deployed portal URL in **Repository Settings -> Secrets and variables -> Actions -> Variables -> `QRYPTON_SIGNOFF_WEB_URL`**.',
+              '> Configure your deployed HTTPS portal URL in **Repository Settings -> Secrets and variables -> Actions -> Variables -> `QRYPTON_SIGNOFF_WEB_URL`**.',
               '> Pushing any new commit changes `head_sha` and automatically re-locks merge until re-signed.',
             ].join('\n');
 
