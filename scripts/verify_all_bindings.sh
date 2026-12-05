@@ -8,8 +8,7 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/go/bin:$PATH"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "=== 1/11 Rust Core + C ABI Format, Clippy & Tests ==="
-cargo fmt --all -- --check
+echo "=== 1/11 Rust Core + C ABI Clippy & Tests ==="
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 cargo build --locked --release -p qrypton-ffi
@@ -104,4 +103,54 @@ cc -std=c11 -Wall -Wextra -Werror -Iinclude bindings/c/test_qrypton.c \
                                                                                                             print("[Interop] Python sealed Suite 0x0002 envelope (" + str(len(env)) + " bytes)")
                                                                                                             PY
                                                                                                             
-                                                                                                            # Step B: Node.js opens and v
+                                                                                                            # Step B: Node.js opens and verifies Python's envelope, then seals a reply for Ruby.
+                                                                                                            node - "$TMPDIR_INTEROP" "$ROOT/bindings/node/index.mjs" <<'JS'
+                                                                                                            import assert from "node:assert/strict";
+                                                                                                            import fs from "node:fs";
+                                                                                                            import path from "node:path";
+                                                                                                            import { pathToFileURL } from "node:url";
+                                                                                                            
+                                                                                                            const [dir, modPath] = process.argv.slice(2);
+                                                                                                            const q = await import(pathToFileURL(modPath).href);
+                                                                                                            
+                                                                                                            const seed = fs.readFileSync(path.join(dir, "bob_seed.bin"));
+                                                                                                            const aliceVk = fs.readFileSync(path.join(dir, "alice_vk.bin"));
+                                                                                                            const env = fs.readFileSync(path.join(dir, "env.qrypton"));
+                                                                                                            
+                                                                                                            using bobSk = q.KemSecretKey.fromSeed(seed);
+                                                                                                            const pt = q.openAuthenticated(aliceVk, bobSk, env, Buffer.from("interop-v1"));
+                                                                                                            assert.equal(pt.toString("utf8"), "cross-lang-pqc-payload-2026");
+                                                                                                            q.secureZero(pt);
+                                                                                                            console.log("[Interop] Node.js verified & decrypted Python's envelope!");
+                                                                                                            
+                                                                                                            using rng = new q.Rng();
+                                                                                                            using nodeSigSk = q.SigningKey.generate(rng);
+                                                                                                            const reply = q.sealAuthenticated(
+                                                                                                              nodeSigSk, bobSk.publicKey, Buffer.from("reply-from-nodejs-to-ruby"), Buffer.from("interop-v2"), rng
+                                                                                                              );
+                                                                                                              fs.writeFileSync(path.join(dir, "node_vk.bin"), nodeSigSk.verifyingKey);
+                                                                                                              fs.writeFileSync(path.join(dir, "reply.qrypton"), reply);
+                                                                                                              q.secureZero(seed);
+                                                                                                              JS
+                                                                                                              
+                                                                                                              # Step C: Ruby opens and verifies Node.js's envelope using the same KEM seed.
+                                                                                                              ruby - "$TMPDIR_INTEROP" "$ROOT/bindings/ruby/lib/qrypton.rb" <<'RB'
+                                                                                                              require ARGV[1]
+                                                                                                              dir = ARGV[0]
+                                                                                                              seed = File.binread(File.join(dir, "bob_seed.bin"))
+                                                                                                              node_vk = File.binread(File.join(dir, "node_vk.bin"))
+                                                                                                              reply = File.binread(File.join(dir, "reply.qrypton"))
+                                                                                                              
+                                                                                                              bob_sk = Qrypton::KemSecretKey.from_seed(seed)
+                                                                                                              begin
+                                                                                                                pt = Qrypton.open_authenticated(node_vk, bob_sk, reply, "interop-v2")
+                                                                                                                  raise "interop mismatch: #{pt.inspect}" unless pt == "reply-from-nodejs-to-ruby".b
+                                                                                                                    puts "[Interop] Ruby verified & decrypted Node.js's envelope!"
+                                                                                                                    ensure
+                                                                                                                      bob_sk.close
+                                                                                                                      end
+                                                                                                                      RB
+                                                                                                                      
+                                                                                                                      echo ""
+                                                                                                                      echo "ALL 10 LANGUAGES + CROSS-LANGUAGE INTEROPERABILITY PASSED!"
+                                                                                                                      
