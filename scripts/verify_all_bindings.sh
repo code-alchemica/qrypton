@@ -9,9 +9,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "=== 1/11 Rust Core + C ABI Clippy & Tests ==="
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --all-features
-cargo build --release -p qrypton-ffi
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo build --locked --release -p qrypton-ffi
 
 echo "=== 2/11 C11 Binding ==="
 cc -std=c11 -Wall -Wextra -Werror -Iinclude bindings/c/test_qrypton.c \

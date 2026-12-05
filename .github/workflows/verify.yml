@@ -23,17 +23,17 @@ jobs:
 
       - name: Install the supported Rust toolchain
         run: >-
-          rustup toolchain install 1.85.0 --profile minimal &&
-          rustup component add --toolchain 1.85.0 rustfmt clippy
+          rustup toolchain install 1.88.0 --profile minimal &&
+          rustup component add --toolchain 1.88.0 rustfmt clippy
 
       - name: Lint all feature combinations used by the workspace
-        run: cargo +1.85.0 clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo +1.88.0 clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Run all Rust tests
-        run: cargo +1.85.0 test --workspace --all-features
+        run: cargo +1.88.0 test --locked --workspace --all-features
 
       - name: Build release C ABI
-        run: cargo +1.85.0 build --release -p qrypton-ffi
+        run: cargo +1.88.0 build --locked --release -p qrypton-ffi
 
       - name: Verify the C11 binding against the release ABI
         run: >-
