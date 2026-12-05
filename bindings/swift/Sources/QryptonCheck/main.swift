@@ -10,7 +10,7 @@ func must(_ cond: Bool, _ msg: String) {
 }
 
 do {
-    must(Qrypton.version == "0.1.0", "version mismatch")
+    must(Qrypton.version == "0.1.1", "version mismatch")
     try Qrypton.hardenProcess()
 
     let rng = try QryptonRng()

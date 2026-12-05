@@ -7,7 +7,7 @@ def assert_eq(a, b, msg = "assertion failed")
   raise "#{msg}: expected #{b.inspect}, got #{a.inspect}" unless a == b
 end
 
-assert_eq(Qrypton.version, "0.1.0", "version mismatch")
+assert_eq(Qrypton.version, "0.1.1", "version mismatch")
 Qrypton.harden_process
 
 Qrypton::Rng.open do |rng|

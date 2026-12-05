@@ -4,14 +4,14 @@
 
 **Zero-Trust Hybrid Post-Quantum Cryptography Library**
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/badge/release-v0.1.1-blue)](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.1)
 [![Rust](https://img.shields.io/badge/rust-edition%202024%20%7C%20forbid(unsafe__code)-orange)](src/lib.rs)
 [![NIST PQC](https://img.shields.io/badge/NIST%20PQC-FIPS%20203%20%7C%20204%20%7C%20205-brightgreen)](README.md#1-threat-model--security-guarantees-matrix)
 [![Languages](https://img.shields.io/badge/bindings-10%20languages-purple)](README.md#5-multi-language-compatibility-10-languages)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-lightgrey)](#license)
 
 **Language:** **English** | [Bahasa Indonesia](README.id.md)  
-**Docs & Resources:** [GitHub Wiki (How-To Guides)](https://github.com/code-alchemica/qrypton/wiki) · [Password Security Guide](https://github.com/code-alchemica/qrypton/wiki/Password-Security-Guide) · [Benchmarks, Charts & Live Examples (`qrypton-demo`)](https://github.com/fabrianivan/qrypton-demo) · [Releases](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.0)
+**Docs & Resources:** [GitHub Wiki (How-To Guides)](https://github.com/code-alchemica/qrypton/wiki) · [Password Security Guide](https://github.com/code-alchemica/qrypton/wiki/Password-Security-Guide) · [Benchmarks, Charts & Live Examples (`qrypton-demo`)](https://github.com/fabrianivan/qrypton-demo) · [Releases](https://github.com/code-alchemica/qrypton/releases/tag/v0.1.1)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ```toml
 [dependencies]
-qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.0" }
+qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.1" }
 # Pin the commit digest in production. Optional features: "slh-dsa" (FIPS 205 root of trust)
 # and "hardening" (page locking, core-dump suppression, and x86_64 RDSEED mixing).
 ```

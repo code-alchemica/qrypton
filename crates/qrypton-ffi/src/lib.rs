@@ -565,7 +565,7 @@ where
 /// Return NUL-terminated static semantic version string.
 #[unsafe(no_mangle)]
 pub extern "C" fn qrypton_version() -> *const c_char {
-    c"0.1.0".as_ptr()
+    c"0.1.1".as_ptr()
 }
 
 /// Return NUL-terminated static, log-safe message for a status code.

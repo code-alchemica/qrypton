@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "qrypton"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Zero-trust hybrid post-quantum cryptography: X25519+ML-KEM-1024, Ed25519+ML-DSA-87, SLH-DSA, key-committing XChaCha20-Poly1305"
