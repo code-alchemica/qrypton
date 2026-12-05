@@ -5,24 +5,57 @@ on:
     types: [opened, synchronize, reopened]
 
 permissions:
+  issues: write
   statuses: write
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   require-external-signoff:
     name: Post Pending External Web Sign-Off Status
+    if: github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     steps:
       - name: Set qrypton/external-web-signoff commit status to pending & post portal link
         uses: actions/github-script@v7
         env:
-          PORTAL_URL: ${{ vars.QRYPTON_SIGNOFF_WEB_URL || 'http://127.0.0.1:8787' }}
+          PORTAL_URL: ${{ vars.QRYPTON_SIGNOFF_WEB_URL }}
         with:
           script: |
             const pr = context.payload.pull_request;
             const headSha = pr.head.sha;
             const prNumber = pr.number;
-            const portalBase = (process.env.PORTAL_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
+            const configuredPortal = process.env.PORTAL_URL?.trim();
+            if (!configuredPortal) {
+              await github.rest.repos.createCommitStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: headSha,
+                state: 'error',
+                context: 'qrypton/external-web-signoff',
+                description: 'QRYPTON_SIGNOFF_WEB_URL repository variable is not configured',
+              });
+              core.setFailed('QRYPTON_SIGNOFF_WEB_URL must be configured before the protected-branch sign-off gate can pass.');
+              return;
+            }
+            let portalBase;
+            try {
+              const parsed = new URL(configuredPortal);
+              if (parsed.protocol !== 'https:') {
+                throw new Error('portal URL must use HTTPS');
+              }
+              portalBase = parsed.toString().replace(/\/+$/, '');
+            } catch (error) {
+              await github.rest.repos.createCommitStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: headSha,
+                state: 'error',
+                context: 'qrypton/external-web-signoff',
+                description: 'QRYPTON_SIGNOFF_WEB_URL must be a valid HTTPS URL',
+              });
+              core.setFailed(`Invalid QRYPTON_SIGNOFF_WEB_URL: ${error.message}`);
+              return;
+            }
             const signUrl = `${portalBase}/pr/${prNumber}?sha=${headSha}`;
 
             await github.rest.repos.createCommitStatus({
