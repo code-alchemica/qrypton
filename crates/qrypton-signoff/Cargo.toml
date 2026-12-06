@@ -1,0 +1,35 @@
+[package]
+name = "qrypton-signoff"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Maintainer tool: sign and verify Qrypton pull-request sign-offs (Ed25519 + ML-DSA-87)"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/code-alchemica/qrypton"
+homepage = "https://github.com/code-alchemica/qrypton"
+# Repository tooling for the protected-branch sign-off gate; never published.
+publish = false
+
+[[bin]]
+name = "qrypton-signoff"
+path = "src/main.rs"
+
+[dependencies]
+# `rlimit` lets the tool disable core dumps while a signing seed is in memory.
+qrypton = { path = "../..", features = ["rlimit"] }
+# Constant-time Base64 for the signing seed, verifying keys and signatures.
+base64ct = { version = "=1.8.3", default-features = false, features = ["alloc"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"

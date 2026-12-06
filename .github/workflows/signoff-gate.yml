@@ -1,0 +1,112 @@
+name: Qrypton Sign-Off Gate
+
+# Marks every pull request into the default branch as awaiting a Qrypton hybrid sign-off
+# (Ed25519 + FIPS 204 ML-DSA-87) and tells the maintainer how to produce one. The sign-off
+# itself is verified by `signoff-verify.yml`.
+#
+# Trust model: `pull_request_target` always runs the workflow definition from the base
+# branch, and this workflow never checks out or executes pull-request code, so a pull
+# request cannot change how its own gate behaves.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  request-signoff:
+    name: Request Qrypton sign-off
+    # `edited` also fires for title and description edits; only a base-branch change matters.
+    if: >-
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      (github.event.action != 'edited' || github.event.changes.base != null)
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Mark the head commit as awaiting sign-off and post instructions
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const STATUS_CONTEXT = 'qrypton/signoff';
+            const MARKER = '<!-- qrypton-signoff-gate -->';
+            const BOT = 'github-actions[bot]';
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const number = pr.number;
+            const sha = pr.head.sha;
+            const base = pr.base.ref;
+
+            // A sign-off that already verified for this exact commit stays valid (for
+            // example when the pull request is closed and reopened): never downgrade it.
+            // Statuses are listed newest first.
+            const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+              owner,
+              repo,
+              ref: sha,
+              per_page: 100,
+            });
+            const latest = statuses.find((status) => status.context === STATUS_CONTEXT);
+            const signed = Boolean(latest) && latest.state === 'success' && latest.creator?.login === BOT;
+            if (!signed) {
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha,
+                state: 'pending',
+                context: STATUS_CONTEXT,
+                description: `Awaiting a Qrypton hybrid sign-off of ${sha.slice(0, 12)}`,
+              });
+            }
+
+            // Runs for older head commits must not overwrite the current instructions.
+            const { data: current } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (current.head.sha !== sha) {
+              core.notice(`The head moved to ${current.head.sha}; leaving the instructions to that run.`);
+              return;
+            }
+
+            const slug = `${owner}/${repo}`;
+            const blob = `https://github.com/${slug}/blob/${base}/.github/signoff`;
+            const body = [
+              MARKER,
+              signed ? '### Qrypton sign-off recorded' : '### Qrypton sign-off required',
+              '',
+              `\`${base}\` accepts this pull request only after an authorized maintainer signs its head commit with a Qrypton hybrid signature (Ed25519 + FIPS 204 ML-DSA-87).`,
+              '',
+              '| | |',
+              '| :--- | :--- |',
+              `| **Required status** | \`${STATUS_CONTEXT}\`: ${signed ? 'verified' : 'pending'} |`,
+              `| **Commit to sign** | \`${sha}\` |`,
+              `| **Accepted keys** | [\`.github/signoff/authorized_keys\`](${blob}/authorized_keys) on \`${base}\` |`,
+              '',
+              ...(signed
+                ? [`This commit already carries a verified sign-off (${latest.description}).`]
+                : [
+                    'After reviewing exactly that commit, sign it and post the result as a comment:',
+                    '',
+                    '```bash',
+                    `cargo run --locked -p qrypton-signoff -- sign --repo ${slug} --pr ${number} --base ${base} --sha ${sha} \\`,
+                    `  | gh pr comment ${number} --repo ${slug} --body-file -`,
+                    '```',
+                  ]),
+              '',
+              `The comment is verified by the \`Qrypton Sign-Off Verify\` workflow running from \`${base}\`. Pushing a new commit changes the head and needs a new sign-off. Details: [\`.github/signoff/README.md\`](${blob}/README.md).`,
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (comment) => comment.user?.login === BOT && comment.body?.startsWith(MARKER),
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            }
