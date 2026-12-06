@@ -633,6 +633,11 @@ QryptonStatus qrypton_session_id(
     uint8_t out_session_id[QRYPTON_SESSION_ID_LEN]
 );
 
+/**
+ * Read the current PQ KEM ratchet epoch. It grows by one per KEM ratchet step sent or
+ * received; on the responder it can move back when its own unacknowledged steps are
+ * superseded by a crossing initiator step.
+ */
 QryptonStatus qrypton_session_epoch(
     const QryptonSessionHandle *session,
     uint64_t *out_epoch
@@ -647,6 +652,16 @@ QryptonStatus qrypton_session_encrypt(
     QryptonBuffer *out_wire
 );
 
+/**
+ * Perform a full X25519 + ML-KEM-1024 KEM ratchet step and encrypt `plaintext`.
+ *
+ * Either peer may call this at any time. If both step from the same epoch, the initiator's
+ * step wins and the responder adopts it when the frames are decrypted; no frame is lost.
+ *
+ * Returns QRYPTON_ERR_LIMIT_EXCEEDED, changing nothing, while 16 earlier steps of this peer
+ * are still unacknowledged: use qrypton_session_encrypt() until a frame the peer sent after
+ * processing one of them has been decrypted.
+ */
 QryptonStatus qrypton_session_ratchet_send(
     QryptonSessionHandle *session,
     const uint8_t *plaintext,
@@ -657,6 +672,13 @@ QryptonStatus qrypton_session_ratchet_send(
     QryptonBuffer *out_wire
 );
 
+/**
+ * Authenticate and decrypt a symmetric-ratchet or KEM-ratchet frame.
+ *
+ * Frames must be passed in the order the peer produced them. A replayed frame, or one that
+ * arrives ahead of an earlier frame, returns QRYPTON_ERR_AUTHENTICATION_FAILED and leaves
+ * the session unchanged.
+ */
 QryptonStatus qrypton_session_decrypt(
     QryptonSessionHandle *session,
     const uint8_t *wire,
