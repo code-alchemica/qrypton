@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/qrypton-ffi"]
+members = [".", "crates/qrypton-ffi", "crates/qrypton-signoff"]
 resolver = "3"
 
 [package]

@@ -402,6 +402,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrypton-signoff"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "qrypton",
+ "zeroize",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
