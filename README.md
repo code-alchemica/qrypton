@@ -29,16 +29,18 @@
 
 ```toml
 [dependencies]
-qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.1" }
-# Pin the commit digest in production. Optional features: "slh-dsa" (FIPS 205 root of trust)
-# and "hardening" (page locking, core-dump suppression, and x86_64 RDSEED mixing).
+qrypton = { git = "https://github.com/code-alchemica/qrypton.git", tag = "v0.1.1", features = ["hardening"] }
+# Pin the commit digest in production. "hardening" (page locking, core-dump suppression, and
+# x86_64 RDSEED mixing) is what makes the fail-closed assert below hold: without it,
+# `harden_process()` reports `core_dumps_disabled = false`. "slh-dsa" optionally adds the
+# FIPS 205 root of trust.
 ```
 
 ```rust
 use qrypton::{QryptonRng, Result, harden_process, kem, open_authenticated, seal_authenticated, sig};
 
 fn main() -> Result<()> {
-    let hardening = harden_process()?; // Disables core dumps with `--features rlimit` / `hardening`
+    let hardening = harden_process()?; // Disables core dumps (needs the `rlimit` / `hardening` feature)
     assert!(hardening.core_dumps_disabled); // Fail closed if your deployment requires it.
     let mut rng = QryptonRng::new()?; // Kernel CSPRNG + NIST SP 800-90B RCT/APT health tests
 

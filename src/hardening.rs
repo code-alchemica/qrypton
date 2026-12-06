@@ -26,24 +26,26 @@ pub struct HardeningReport {
 
 /// Disable OS core dumps for the current process (`RLIMIT_CORE = 0`).
 ///
-/// Requires the `rlimit` Cargo feature. Without that feature enabled, returns
-/// [`QryptonError::HardeningUnavailable`].
+/// Requires the `rlimit` Cargo feature on a Unix target (`setrlimit(2)` does not exist
+/// elsewhere). In any other configuration, returns [`QryptonError::HardeningUnavailable`].
 ///
 /// # Errors
-/// Returns [`QryptonError::HardeningUnavailable`] if the feature is disabled or the
-/// operating system rejects the `setrlimit` call.
-#[cfg(feature = "rlimit")]
+/// Returns [`QryptonError::HardeningUnavailable`] if the feature is disabled, the target is
+/// not Unix, or the operating system rejects the `setrlimit` call.
+#[cfg(all(feature = "rlimit", unix))]
 pub fn disable_core_dumps() -> Result<()> {
     rlimit::setrlimit(rlimit::Resource::CORE, 0, 0).map_err(|_| QryptonError::HardeningUnavailable)
 }
 
 /// Disable OS core dumps for the current process (`RLIMIT_CORE = 0`).
 ///
-/// Compile with `--features rlimit` (or `--features hardening`) to enable this call.
+/// Compile with `--features rlimit` (or `--features hardening`) for a Unix target to enable
+/// this call.
 ///
 /// # Errors
-/// Always returns [`QryptonError::HardeningUnavailable`] when the `rlimit` feature is not enabled.
-#[cfg(not(feature = "rlimit"))]
+/// Always returns [`QryptonError::HardeningUnavailable`] when the `rlimit` feature is not
+/// enabled or the target is not Unix.
+#[cfg(not(all(feature = "rlimit", unix)))]
 pub fn disable_core_dumps() -> Result<()> {
     Err(QryptonError::HardeningUnavailable)
 }
@@ -57,14 +59,14 @@ pub fn disable_core_dumps() -> Result<()> {
 /// Returns [`QryptonError::HardeningUnavailable`] if an enabled hardening primitive fails
 /// at the OS level.
 pub fn harden_process() -> Result<HardeningReport> {
-    #[cfg(feature = "rlimit")]
+    #[cfg(all(feature = "rlimit", unix))]
     {
         disable_core_dumps()?;
         Ok(HardeningReport {
             core_dumps_disabled: true,
         })
     }
-    #[cfg(not(feature = "rlimit"))]
+    #[cfg(not(all(feature = "rlimit", unix)))]
     {
         Ok(HardeningReport {
             core_dumps_disabled: false,
@@ -79,9 +81,13 @@ pub fn harden_process() -> Result<HardeningReport> {
 /// * Never implements `Clone`, `Copy`, `Display`, or unredacted `Debug`.
 #[cfg(feature = "region")]
 pub struct LockedSecret<const N: usize> {
-    data: Box<[u8; N]>,
-    // Dropped AFTER `Drop::drop` runs, guaranteeing bytes are wiped before unlock.
+    // Field order is load-bearing. `Drop::drop` wipes `data` first; the fields are then
+    // dropped in declaration order, so the page lock is released while the allocation is
+    // still alive and only afterwards is the buffer freed (wipe -> unlock -> free). The
+    // reverse order would call `munlock` on memory that has already been returned to the
+    // allocator, and possibly unmapped or handed to another thread.
     _lock: Option<region::LockGuard>,
+    data: Box<[u8; N]>,
 }
 
 #[cfg(feature = "region")]
@@ -100,7 +106,7 @@ impl<const N: usize> LockedSecret<N> {
                 region::lock(data.as_ptr(), N).map_err(|_| QryptonError::HardeningUnavailable)?;
             Some(guard)
         };
-        Ok(Self { data, _lock: lock })
+        Ok(Self { _lock: lock, data })
     }
 
     /// Move an existing array into a page-locked buffer, wiping the caller's stack copy.
@@ -211,5 +217,24 @@ mod tests {
         assert!(bool::from(a.ct_eq(&b)));
         assert!(!bool::from(a.ct_eq(&c)));
         Ok(())
+    }
+
+    /// A multi-page buffer is large enough for allocators to give it a mapping of its own,
+    /// which is unmapped again as soon as the buffer is freed. Dropping it must therefore
+    /// release the page lock before the memory goes away.
+    #[cfg(feature = "region")]
+    #[test]
+    fn locked_secret_large_buffer_roundtrips_and_drops_cleanly() {
+        const LEN: usize = 256 * 1024;
+        for _ in 0..8 {
+            // Locking this much can legitimately exceed `RLIMIT_MEMLOCK`; that is not a failure.
+            let Ok(mut secret) = LockedSecret::<LEN>::zeroed() else {
+                return;
+            };
+            secret.expose_mut().fill(0xA5);
+            assert_eq!(secret.len(), LEN);
+            assert!(secret.as_slice().iter().all(|&b| b == 0xA5));
+            drop(secret);
+        }
     }
 }

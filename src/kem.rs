@@ -235,9 +235,10 @@ impl fmt::Debug for QryptonSecretKey {
 
 impl Drop for QryptonSecretKey {
     fn drop(&mut self) {
-        // Both `x25519_dalek::StaticSecret` and `ml_kem::DecapsulationKey1024`
-        // zeroize their secret material in their own `Drop` implementations.
-        // Calling zeroize on our wrapper marker guarantees drop-order clarity.
+        // Intentionally empty: `x25519_dalek::StaticSecret` and `ml_kem::DecapsulationKey1024`
+        // wipe themselves in their own `Drop` (asserted at compile time at the top of this
+        // module). This impl adds no wiping of its own; its only effect is that the secret
+        // fields can never be moved out of the wrapper.
     }
 }
 

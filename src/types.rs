@@ -229,6 +229,16 @@ impl<const N: usize> SecretBytes<N> {
         out
     }
 
+    /// Copy an exact-length slice straight into a fresh self-wiping buffer.
+    ///
+    /// Returns [`QryptonError::InvalidLength`] instead of panicking if `slice.len() != N`.
+    pub(crate) fn try_from_slice(slice: &[u8]) -> Result<Self> {
+        let src: &[u8; N] = slice.try_into().map_err(|_| QryptonError::InvalidLength)?;
+        let mut out = Self::zeroed();
+        out.0.copy_from_slice(src);
+        Ok(out)
+    }
+
     #[must_use]
     pub(crate) const fn expose(&self) -> &[u8; N] {
         &self.0
@@ -368,10 +378,7 @@ impl QryptonAeadKey {
     /// # Errors
     /// Returns [`QryptonError::InvalidLength`] if `slice.len() != 32`.
     pub fn try_from_slice(slice: &[u8]) -> Result<Self> {
-        let mut key = SecretBytes::<KEY_LEN>::zeroed();
-        let arr: &[u8; KEY_LEN] = slice.try_into().map_err(|_| QryptonError::InvalidLength)?;
-        key.expose_mut().copy_from_slice(arr);
-        Ok(Self(key))
+        SecretBytes::try_from_slice(slice).map(Self)
     }
 
     /// Borrow the raw 32-byte key material.
@@ -596,6 +603,12 @@ impl QryptonCiphertext {
             commit_tag,
             body,
         }
+    }
+
+    /// Take the ciphertext apart into `(nonce, commit_tag, body)` without copying the body,
+    /// so it can be decrypted in place.
+    pub(crate) fn into_parts(self) -> ([u8; NONCE_LEN], [u8; COMMIT_TAG_LEN], Vec<u8>) {
+        (self.nonce, self.commit_tag, self.body)
     }
 
     /// The 24-byte public nonce bound to this ciphertext.

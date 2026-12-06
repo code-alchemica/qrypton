@@ -120,13 +120,10 @@ pub fn seal(
         aad,
     ]);
 
-    let aead_ct = aead::encrypt(&aead_key, nonce, plaintext, &bound_aad)?;
-    let aead_bytes = aead_ct.to_bytes();
-
     let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN.saturating_add(payload_len));
     wire.extend_from_slice(&hdr_bytes);
     wire.extend_from_slice(&kem_ct_bytes);
-    wire.extend_from_slice(&aead_bytes);
+    aead::encrypt_into(&aead_key, nonce, plaintext, &bound_aad, &mut wire)?;
     Ok(wire)
 }
 
@@ -168,7 +165,7 @@ pub fn open(
         aad,
     ]);
 
-    aead::decrypt(&aead_key, &aead_ct, &bound_aad)
+    aead::decrypt_owned(&aead_key, aead_ct, &bound_aad)
 }
 
 /// Signcrypt `plaintext` from `sender` to `recipient` using an authenticated hybrid envelope
@@ -224,8 +221,12 @@ pub fn seal_authenticated(
         aad,
     ]);
 
-    let aead_ct = aead::encrypt(&aead_key, nonce, plaintext, &bound_aad)?;
-    let aead_bytes = aead_ct.to_bytes();
+    let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN.saturating_add(payload_len));
+    wire.extend_from_slice(&hdr_bytes);
+    wire.extend_from_slice(&kem_ct_bytes);
+    let aead_start = wire.len();
+    aead::encrypt_into(&aead_key, nonce, plaintext, &bound_aad, &mut wire)?;
+    let aead_bytes = wire.get(aead_start..).ok_or(QryptonError::CryptoFailure)?;
 
     // Encrypt-then-Sign over the complete transcript including header, keys, KEM CT, AEAD CT, and AAD.
     let transcript = kdf::sha3_512_lp(&[
@@ -234,17 +235,12 @@ pub fn seal_authenticated(
         &recipient_fp,
         sender_fp,
         &kem_ct_bytes,
-        &aead_bytes,
+        aead_bytes,
         aad,
     ]);
     let signature = sender_sk.sign(&transcript, b"qrypton-envelope-v1", rng)?;
-    let sig_bytes = signature.to_bytes();
 
-    let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN.saturating_add(payload_len));
-    wire.extend_from_slice(&hdr_bytes);
-    wire.extend_from_slice(&kem_ct_bytes);
-    wire.extend_from_slice(&aead_bytes);
-    wire.extend_from_slice(&sig_bytes);
+    wire.extend_from_slice(&signature.to_bytes());
     Ok(wire)
 }
 
@@ -315,7 +311,7 @@ pub fn open_authenticated(
         aad,
     ]);
 
-    aead::decrypt(&aead_key, &aead_ct, &bound_aad)
+    aead::decrypt_owned(&aead_key, aead_ct, &bound_aad)
 }
 
 /// Encrypt an arbitrarily large stream for `recipient` using Hybrid KEM (X25519 + ML-KEM-1024)
@@ -333,7 +329,7 @@ pub fn seal_stream<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<u64> {
-    if !(aead::MIN_CHUNK_SIZE..=aead::MAX_CHUNK_SIZE).contains(&chunk_size) {
+    if !aead::chunk_size_in_range(chunk_size) {
         return Err(QryptonError::InvalidLength);
     }
     let (kem_ct, shared) = kem::encapsulate_for_suite(CipherSuite::HybridStream, recipient, rng)?;
@@ -341,9 +337,7 @@ pub fn seal_stream<R: Read, W: Write>(
     let kem_ct_bytes = kem_ct.to_bytes();
 
     let mut preamble = Vec::with_capacity(STREAM_ENVELOPE_PREAMBLE_LEN);
-    preamble.extend_from_slice(&QRYPTON_MAGIC);
-    preamble.push(QRYPTON_VERSION);
-    preamble.extend_from_slice(&CipherSuite::HybridStream.id().to_be_bytes());
+    preamble.extend_from_slice(&stream_prefix(CipherSuite::HybridStream));
     preamble.extend_from_slice(&kem_ct_bytes);
 
     writer.write_all(&preamble)?;
@@ -353,6 +347,36 @@ pub fn seal_stream<R: Read, W: Write>(
         kdf::sha3_256_lp(&[b"QRYPTON-STREAM-ENV-AAD-v1", &preamble, &recipient_fp, aad]);
 
     aead::encrypt_stream(&stream_key, &stream_aad, chunk_size, rng, reader, writer)
+}
+
+/// Encode the 7-byte streaming envelope prefix (`"QRYP" || version || suite`).
+fn stream_prefix(suite: CipherSuite) -> [u8; STREAM_ENV_PREFIX_LEN] {
+    let mut prefix = [0u8; STREAM_ENV_PREFIX_LEN];
+    let (magic_dst, rest) = prefix.split_at_mut(4);
+    magic_dst.copy_from_slice(&QRYPTON_MAGIC);
+    let (ver_dst, suite_dst) = rest.split_at_mut(1);
+    ver_dst.copy_from_slice(&[QRYPTON_VERSION]);
+    suite_dst.copy_from_slice(&suite.id().to_be_bytes());
+    prefix
+}
+
+/// Read a `len`-byte streaming envelope preamble from `reader`.
+///
+/// The 7-byte prefix is read and validated against `expected_suite` first, so input that is
+/// not a Qrypton stream of the expected kind is rejected before anything else is consumed.
+fn read_stream_preamble<R: Read>(
+    reader: &mut R,
+    len: usize,
+    expected_suite: CipherSuite,
+) -> Result<Vec<u8>> {
+    let mut preamble = vec![0u8; len];
+    let (prefix_dst, rest_dst) = preamble
+        .split_at_mut_checked(STREAM_ENV_PREFIX_LEN)
+        .ok_or(QryptonError::InvalidLength)?;
+    aead::read_exact_or_truncated(reader, prefix_dst)?;
+    parse_stream_prefix(prefix_dst, expected_suite)?;
+    aead::read_exact_or_truncated(reader, rest_dst)?;
+    Ok(preamble)
 }
 
 /// Validate the 7-byte streaming envelope prefix (`"QRYP" || version || suite`) and check `expected_suite`.
@@ -385,6 +409,9 @@ fn parse_stream_prefix(prefix: &[u8], expected_suite: CipherSuite) -> Result<()>
 /// Rejects header/suite tampering, chunk reordering, stream truncation, and trailing bytes.
 /// Returns total plaintext bytes written.
 ///
+/// If this returns an error, `writer` may already hold an authenticated but incomplete prefix
+/// of the plaintext; see [`aead::decrypt_stream`] ("Partial output on error").
+///
 /// # Errors
 /// Propagates header, length, encoding, suite, authentication, or I/O errors.
 pub fn open_stream<R: Read, W: Write>(
@@ -393,21 +420,11 @@ pub fn open_stream<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<u64> {
-    let mut preamble = vec![0u8; STREAM_ENVELOPE_PREAMBLE_LEN];
-    let map_read_err = |e: std::io::Error| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            QryptonError::InvalidLength
-        } else {
-            QryptonError::Io
-        }
-    };
-    {
-        let (prefix_dst, rest_dst) = preamble.split_at_mut(STREAM_ENV_PREFIX_LEN);
-        reader.read_exact(prefix_dst).map_err(map_read_err)?;
-        parse_stream_prefix(prefix_dst, CipherSuite::HybridStream)?;
-        reader.read_exact(rest_dst).map_err(map_read_err)?;
-    }
-
+    let preamble = read_stream_preamble(
+        reader,
+        STREAM_ENVELOPE_PREAMBLE_LEN,
+        CipherSuite::HybridStream,
+    )?;
     let (_prefix, kem_slice) = preamble.split_at(STREAM_ENV_PREFIX_LEN);
 
     let kem_ct = QryptonKemCiphertext::from_bytes(kem_slice)?;
@@ -427,7 +444,7 @@ pub fn open_stream<R: Read, W: Write>(
 ///
 /// The sender's hybrid signature signs the preamble (`prefix || kem_ct || recipient_fp || sender_fp || aad`)
 /// before chunk 0, enabling [`open_stream_authenticated`] to perform **Verify-before-Decrypt**
-/// in $O(\text{chunk\_size})$ memory without buffering the entire stream.
+/// in `O(chunk_size)` memory without buffering the entire stream.
 ///
 /// # Errors
 /// Propagates entropy, KEM, signing, chunk-size, limit, or I/O errors.
@@ -440,7 +457,7 @@ pub fn seal_stream_authenticated<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<u64> {
-    if !(aead::MIN_CHUNK_SIZE..=aead::MAX_CHUNK_SIZE).contains(&chunk_size) {
+    if !aead::chunk_size_in_range(chunk_size) {
         return Err(QryptonError::InvalidLength);
     }
     let (kem_ct, shared) =
@@ -448,12 +465,7 @@ pub fn seal_stream_authenticated<R: Read, W: Write>(
     let stream_key = shared.into_aead_key(b"QRYPTON-STREAM-AUTH-KEY-v1")?;
     let kem_ct_bytes = kem_ct.to_bytes();
 
-    let mut prefix = [0u8; STREAM_ENV_PREFIX_LEN];
-    let (m_dst, rest) = prefix.split_at_mut(4);
-    m_dst.copy_from_slice(&QRYPTON_MAGIC);
-    let (v_dst, s_dst) = rest.split_at_mut(1);
-    v_dst.copy_from_slice(&[QRYPTON_VERSION]);
-    s_dst.copy_from_slice(&CipherSuite::HybridStreamAuthenticated.id().to_be_bytes());
+    let prefix = stream_prefix(CipherSuite::HybridStreamAuthenticated);
 
     let recipient_fp = recipient_pk.fingerprint();
     let sender_fp = sender_sk.verifying_key().fingerprint();
@@ -491,6 +503,9 @@ pub fn seal_stream_authenticated<R: Read, W: Write>(
 /// Verifies `sender_vk`'s hybrid signature over the preamble *before* decapsulating
 /// `recipient_sk` or decrypting any chunk, then validates every STREAM chunk in order.
 ///
+/// If this returns an error, `writer` may already hold an authenticated but incomplete prefix
+/// of the plaintext; see [`aead::decrypt_stream`] ("Partial output on error").
+///
 /// # Errors
 /// Propagates header, length, encoding, suite, [`QryptonError::VerificationFailed`],
 /// [`QryptonError::AuthenticationFailed`], or I/O errors.
@@ -501,21 +516,11 @@ pub fn open_stream_authenticated<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<u64> {
-    let mut preamble = vec![0u8; AUTH_STREAM_ENVELOPE_PREAMBLE_LEN];
-    let map_read_err = |e: std::io::Error| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            QryptonError::InvalidLength
-        } else {
-            QryptonError::Io
-        }
-    };
-    {
-        let (prefix_dst, rest_dst) = preamble.split_at_mut(STREAM_ENV_PREFIX_LEN);
-        reader.read_exact(prefix_dst).map_err(map_read_err)?;
-        parse_stream_prefix(prefix_dst, CipherSuite::HybridStreamAuthenticated)?;
-        reader.read_exact(rest_dst).map_err(map_read_err)?;
-    }
-
+    let preamble = read_stream_preamble(
+        reader,
+        AUTH_STREAM_ENVELOPE_PREAMBLE_LEN,
+        CipherSuite::HybridStreamAuthenticated,
+    )?;
     let (prefix, rest) = preamble.split_at(STREAM_ENV_PREFIX_LEN);
     let (kem_slice, sig_slice) = rest.split_at(KEM_CIPHERTEXT_LEN);
 
