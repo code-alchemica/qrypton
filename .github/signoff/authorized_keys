@@ -1,0 +1,11 @@
+# Qrypton sign-off keys accepted for pull requests into the default branch.
+#
+# One key per line:  <github-login> <base64 hybrid verifying key (Ed25519 + ML-DSA-87)>
+#
+# A sign-off comment is accepted only when its signature verifies under a key listed here
+# for the account that posted it, and only the copy of this file on the default branch is
+# ever read. A malformed line rejects the whole file. Add a key with:
+#
+#   cargo run --locked -p qrypton-signoff -- keygen --login <github-login> --keys .github/signoff/authorized_keys
+#
+# See README.md in this directory.

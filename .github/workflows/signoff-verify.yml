@@ -1,0 +1,182 @@
+name: Qrypton Sign-Off Verify
+
+# Verifies a `/qrypton-signoff` pull-request comment and, when the Qrypton hybrid signature
+# (Ed25519 + FIPS 204 ML-DSA-87) is valid for the pull request's current head commit,
+# reports the `qrypton/signoff` commit status as `success`.
+#
+# Trust model:
+#   * `issue_comment` always runs the workflow definition from the default branch.
+#   * The verifier is built from the default branch and reads the accepted keys from the
+#     default branch. Pull-request code is never checked out or executed.
+#   * Repository, pull-request number, base branch, head commit and commenter come from
+#     the GitHub API. The comment contributes only the signature.
+#   * A failed verification never changes the commit status, so a bad comment cannot
+#     revoke an earlier valid sign-off.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify Qrypton sign-off
+    if: >-
+      github.event.issue.pull_request != null &&
+      startsWith(github.event.comment.body, '/qrypton-signoff')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Authorize the commenter and resolve the pull request head
+        id: pr
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const number = context.payload.issue.number;
+            const comment = context.payload.comment;
+            const login = comment.user.login;
+            core.setOutput('proceed', 'false');
+
+            const decline = async (reason) => {
+              core.notice(`Ignoring the sign-off comment: ${reason}`);
+              await github.rest.reactions.createForIssueComment({
+                owner,
+                repo,
+                comment_id: comment.id,
+                content: '-1',
+              });
+            };
+
+            // Only accounts that could push to the repository may sign off. This also
+            // keeps strangers from starting verifier builds.
+            if (comment.user.type !== 'User') {
+              return decline('not posted by a user account');
+            }
+            const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner,
+              repo,
+              username: login,
+            });
+            if (!['admin', 'write'].includes(access.permission)) {
+              return decline(`@${login} does not have write access`);
+            }
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (pr.state !== 'open') {
+              return decline('the pull request is not open');
+            }
+            if (pr.base.ref !== context.payload.repository.default_branch) {
+              return decline('the pull request does not target the default branch');
+            }
+
+            fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'signoff-comment.txt'), comment.body ?? '');
+            core.setOutput('proceed', 'true');
+            core.setOutput('number', String(number));
+            core.setOutput('login', login);
+            core.setOutput('sha', pr.head.sha);
+            core.setOutput('base', pr.base.ref);
+
+      - name: Check out the trusted default branch
+        if: steps.pr.outputs.proceed == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Install the supported Rust toolchain
+        if: steps.pr.outputs.proceed == 'true'
+        run: rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Build the verifier from the default branch
+        if: steps.pr.outputs.proceed == 'true'
+        run: cargo +1.88.0 build --locked -p qrypton-signoff
+
+      - name: Verify the signature against the keys on the default branch
+        id: verify
+        if: steps.pr.outputs.proceed == 'true'
+        env:
+          SIGNOFF_REPO: ${{ github.repository }}
+          SIGNOFF_PR: ${{ steps.pr.outputs.number }}
+          SIGNOFF_BASE: ${{ steps.pr.outputs.base }}
+          SIGNOFF_SHA: ${{ steps.pr.outputs.sha }}
+          SIGNOFF_LOGIN: ${{ steps.pr.outputs.login }}
+        run: |
+          set -u
+          if fingerprint="$(target/debug/qrypton-signoff verify \
+              --repo "$SIGNOFF_REPO" --pr "$SIGNOFF_PR" --base "$SIGNOFF_BASE" --sha "$SIGNOFF_SHA" \
+              --login "$SIGNOFF_LOGIN" --keys .github/signoff/authorized_keys \
+              --comment-file "$RUNNER_TEMP/signoff-comment.txt" \
+              2>"$RUNNER_TEMP/signoff-error.txt")" \
+            && [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "verified=true" >>"$GITHUB_OUTPUT"
+            echo "fingerprint=$fingerprint" >>"$GITHUB_OUTPUT"
+          else
+            echo "verified=false" >>"$GITHUB_OUTPUT"
+          fi
+          cat "$RUNNER_TEMP/signoff-error.txt" >&2
+
+      - name: Record the result
+        if: steps.pr.outputs.proceed == 'true'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          SIGNOFF_VERIFIED: ${{ steps.verify.outputs.verified }}
+          SIGNOFF_FINGERPRINT: ${{ steps.verify.outputs.fingerprint }}
+          SIGNOFF_SHA: ${{ steps.pr.outputs.sha }}
+          SIGNOFF_LOGIN: ${{ steps.pr.outputs.login }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const comment = context.payload.comment;
+            const sha = process.env.SIGNOFF_SHA;
+            const login = process.env.SIGNOFF_LOGIN;
+            const react = (content) =>
+              github.rest.reactions.createForIssueComment({ owner, repo, comment_id: comment.id, content });
+
+            if (process.env.SIGNOFF_VERIFIED === 'true') {
+              const fingerprint = process.env.SIGNOFF_FINGERPRINT;
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha,
+                state: 'success',
+                context: 'qrypton/signoff',
+                description: `Signed off by @${login} with key ${fingerprint.slice(0, 16)}`,
+                target_url: comment.html_url,
+              });
+              await react('+1');
+              core.notice(`Sign-off by @${login} verified for ${sha} (key ${fingerprint}).`);
+              return;
+            }
+
+            // The verifier only prints static text and values it has already validated.
+            let reason = 'the verifier did not report a reason';
+            try {
+              const text = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'signoff-error.txt'), 'utf8');
+              const line = text.split('\n').find((entry) => entry.startsWith('error: '));
+              if (line) {
+                reason = line.slice('error: '.length, 400);
+              }
+            } catch {
+              // Keep the generic reason.
+            }
+            await react('-1');
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: context.payload.issue.number,
+              body: [
+                `Sign-off by @${login} was **not accepted** for \`${sha}\`: ${reason}.`,
+                '',
+                'The `qrypton/signoff` status is unchanged. See `.github/signoff/README.md`.',
+              ].join('\n'),
+            });
+            core.setFailed(`Sign-off not accepted: ${reason}`);
