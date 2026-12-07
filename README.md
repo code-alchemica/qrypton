@@ -141,6 +141,24 @@ HybridSig.Verify(VK, M, ctx, Sig):
   return if bool(ok_ed & ok_ml) { Ok(()) } else { Err(VerificationFailed) }
 ```
 
+### D. PQ Double Ratchet Session (`0x0004`): KEM Steps, Simultaneous Ratchets & Delivery Order
+
+```text
+Symmetric frame:   Header (15 B) || 0x00 || u64_be(epoch)     || u64_be(counter) || ct_aead
+KEM-ratchet frame: Header (15 B) || 0x01 || u64_be(new_epoch) || u64_be(0)
+                   || ct_kem (1600 B) || new_ratchet_pk (1600 B) || ct_aead
+```
+
+A KEM ratchet step (`ratchet_send`) encapsulates to the peer's current ratchet key, advertises a fresh local one, and advances the single root key both peers share, resetting both chains. Either peer may step at any time:
+
+- **Simultaneous steps are resolved deterministically.** If both peers step from the same epoch before seeing the other's frame, **the Initiator's step wins**. The Responder rolls back to its pre-step state and adopts the Initiator's step; the Initiator keeps a receive-only view of the Responder's superseded branch. Every frame sent on either branch, and every frame still in flight from the epoch before a step, decrypts.
+- **Pre-step state is retained until acknowledged.** To make that possible, each step keeps the previous root key, decapsulation key and receive chain (in zeroizing storage) until a frame the peer sent after processing the step has been decrypted; they are wiped at that point or when the session is dropped. The previous sending chain is still wiped immediately.
+- **Bounded window.** At most **16** of a peer's own steps may be unacknowledged. A further `ratchet_send` returns `LimitExceeded` (`QRYPTON_ERR_LIMIT_EXCEEDED`) and changes nothing; send with `encrypt_message` until the peer has acknowledged at least one of them.
+- **A superseded step contributes no key material.** The Responder's post-compromise healing takes effect with its next `ratchet_send`, and its `epoch()` can move back to the Initiator's epoch.
+- **Frames must be delivered in order and without loss in each direction.** There is no skipped-message window: a frame that arrives ahead of an earlier one from the same peer (or is replayed) fails with `AuthenticationFailed`, leaves the session unchanged, and can be retried once the missing frames have been delivered.
+
+The frame layout, key schedule and API signatures are the same as in `0.1.1`. Resolving a crossing without loss needs both peers on a release that includes it; a `0.1.1` peer still desynchronizes when its own step crosses.
+
 ---
 
 ## 3. Repository Structure

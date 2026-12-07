@@ -23,6 +23,31 @@
 //!   local ephemeral hybrid public key, healing from full session state compromise (**PCS**).
 //! * **Atomic State Transitions**: receiving a forged or corrupted message fails with
 //!   [`QryptonError::AuthenticationFailed`] without modifying any session keys or counters.
+//!
+//! # Simultaneous KEM ratchet steps
+//! A KEM ratchet step advances the single root key both peers share, so two steps taken from
+//! the same epoch (each peer calling [`QryptonSession::ratchet_send`] before it has seen the
+//! other's frame) would fork the key schedule. The fork is resolved deterministically, without
+//! any change to the wire format:
+//! * **The Initiator's step wins.** The Responder rolls back to the state it had before its
+//!   own step and adopts the Initiator's, so both peers end up on the Initiator's epoch.
+//! * **No frame is lost.** The Initiator keeps a receive-only view of the Responder's
+//!   superseded branch and still decrypts everything the Responder sent on it. Frames that
+//!   were already in flight from the epoch before a step are decrypted the same way.
+//! * To make this possible, each [`QryptonSession::ratchet_send`] retains the pre-step root
+//!   key, local decapsulation key and receive chain until the peer acknowledges the step (any
+//!   frame the peer sent after processing it does, once decrypted), at which point they are
+//!   wiped. At most 16 steps may be unacknowledged at once; a further step fails with
+//!   [`QryptonError::LimitExceeded`] and changes nothing.
+//! * A superseded step contributes no key material: the Responder's post-compromise healing
+//!   takes effect with its next [`QryptonSession::ratchet_send`], and its
+//!   [`QryptonSession::epoch`] can move back to the Initiator's epoch.
+//!
+//! # Transport requirements
+//! Frames must be delivered **in order and without loss in each direction**. There is no
+//! skipped-message window: a frame that arrives ahead of an earlier one from the same peer
+//! fails with [`QryptonError::AuthenticationFailed`] and can be retried once the missing
+//! frames have been delivered. No ordering is required between the two directions.
 
 use crate::aead;
 use crate::error::{QryptonError, Result};
@@ -38,6 +63,7 @@ use crate::types::{
     QryptonNonce, QryptonPlaintext, QryptonSharedSecret, SecretBytes,
 };
 use core::fmt;
+use std::collections::VecDeque;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Exact wire byte length of a [`HandshakeInit`] (`1600 + 1600 = 3200` bytes).
@@ -64,6 +90,11 @@ const FLAG_KEM_RATCHET: u8 = 0x01;
 
 /// Hard per-epoch message cap (`2^32`) forcing periodic PQ KEM ratcheting.
 pub const MAX_MESSAGES_PER_EPOCH: u64 = 1u64 << 32;
+
+/// Maximum number of this peer's own KEM ratchet steps that may be unacknowledged at once
+/// (sent, but no frame the peer sent after processing them has been decrypted yet). Bounds
+/// the pre-step state a session retains to resolve simultaneous ratchet steps.
+const MAX_UNACKED_RATCHETS: usize = 16;
 
 /// First handshake message sent from Initiator to Responder (`3200` bytes).
 #[derive(Clone, PartialEq, Eq)]
@@ -262,6 +293,96 @@ fn derive_message_step(
     Ok((msg_key, msg_nonce, next_chain))
 }
 
+/// A point on the session's key schedule that the peer may still be sending from, other than
+/// the current one: the state before one of our own unacknowledged KEM ratchet steps, or the
+/// tip of the peer's superseded branch.
+///
+/// It holds exactly what authenticating the peer's next frame from that point needs: the
+/// receive chain for a symmetric frame, and the root key plus our decapsulation key for a
+/// KEM-ratchet frame built on it. Always boxed, so that queueing it never copies the secrets
+/// and dropping it wipes them in place.
+struct RecvContext {
+    /// Epoch of `recv_chain`.
+    epoch: u64,
+    root_key: SecretBytes<32>,
+    local_ratchet_sk: QryptonSecretKey,
+    recv_chain: SecretBytes<32>,
+    recv_counter: u64,
+}
+
+impl ZeroizeOnDrop for RecvContext {}
+
+/// Which state on our own key schedule an incoming frame is checked against.
+#[derive(Clone, Copy)]
+enum MainSlot {
+    /// The current epoch.
+    Head,
+    /// The state before our own unacknowledged KEM ratchet step at this queue index.
+    Unacked(usize),
+}
+
+/// The candidate-independent parts of a received KEM-ratchet frame.
+struct KemRatchetFrame {
+    epoch: u64,
+    kem_ct: QryptonKemCiphertext,
+    new_peer_pk: QryptonPublicKey,
+    bound_aad: [u8; 32],
+}
+
+/// Result of authenticating a KEM-ratchet frame against one parent state.
+struct OpenedKemStep {
+    plaintext: QryptonPlaintext,
+    next_root: SecretBytes<32>,
+    /// The ratcheting peer's sending chain, already advanced past message 0.
+    recv_chain: SecretBytes<32>,
+    send_chain: SecretBytes<32>,
+}
+
+/// Authenticate and decrypt a symmetric-ratchet frame against `chain`, returning the plaintext
+/// and the advanced chain key. Mutates nothing.
+fn open_symmetric_frame(
+    chain: &SecretBytes<32>,
+    session_id: &[u8; 32],
+    epoch: u64,
+    counter: u64,
+    ct: QryptonCiphertext,
+    bound_aad: &[u8],
+) -> Result<(QryptonPlaintext, SecretBytes<32>)> {
+    let (msg_key, expected_nonce, next_chain) =
+        derive_message_step(chain, session_id, epoch, counter)?;
+    let plaintext = aead::decrypt_expecting_nonce(&msg_key, ct, &expected_nonce, bound_aad)?;
+    Ok((plaintext, next_chain))
+}
+
+/// Authenticate and decrypt a KEM-ratchet frame as a step from the state described by
+/// `parent_root` and `local_sk`. Mutates nothing.
+fn open_kem_step(
+    parent_root: &SecretBytes<32>,
+    local_sk: &QryptonSecretKey,
+    session_id: &[u8; 32],
+    frame: &KemRatchetFrame,
+    ct: QryptonCiphertext,
+) -> Result<OpenedKemStep> {
+    let ss_ratchet =
+        kem::decapsulate_for_suite(CipherSuite::HybridRatchet, local_sk, &frame.kem_ct)?;
+    let (next_root, peer_send_chain, send_chain) = derive_kem_ratchet_keys(
+        parent_root,
+        &ss_ratchet,
+        session_id,
+        frame.epoch,
+        &frame.new_peer_pk,
+    )?;
+    let (msg_key, expected_nonce, recv_chain) =
+        derive_message_step(&peer_send_chain, session_id, frame.epoch, 0)?;
+    let plaintext = aead::decrypt_expecting_nonce(&msg_key, ct, &expected_nonce, &frame.bound_aad)?;
+    Ok(OpenedKemStep {
+        plaintext,
+        next_root,
+        recv_chain,
+        send_chain,
+    })
+}
+
 /// Single-use Initiator state awaiting the Responder's [`HandshakeResponse`].
 ///
 /// Consumed by value in [`PendingSession::finish`]; wipes all ephemeral secrets on drop.
@@ -303,6 +424,9 @@ impl PendingSession {
             epoch: 0,
             send_counter: 0,
             recv_counter: 0,
+            is_initiator: true,
+            unacked: VecDeque::new(),
+            superseded: None,
         })
     }
 }
@@ -318,6 +442,10 @@ impl ZeroizeOnDrop for PendingSession {}
 /// Established Zero-Trust Hybrid Post-Quantum session supporting per-message symmetric
 /// ratcheting (PFS) and on-demand X25519 + ML-KEM-1024 KEM ratcheting (PCS).
 ///
+/// Both peers may call [`QryptonSession::ratchet_send`] at any time, including at the same
+/// time; see the [module documentation](self) for how crossing steps are resolved and for the
+/// in-order delivery the session requires.
+///
 /// All secret keys and chain keys are deterministically zeroized on `Drop`.
 pub struct QryptonSession {
     session_id: [u8; 32],
@@ -329,6 +457,15 @@ pub struct QryptonSession {
     epoch: u64,
     send_counter: u64,
     recv_counter: u64,
+    /// Handshake role. When both peers take a KEM ratchet step from the same epoch, the
+    /// Initiator's step wins and the Responder's is superseded.
+    is_initiator: bool,
+    /// States before our own KEM ratchet steps that the peer has not acknowledged yet, oldest
+    /// first. Their epochs are consecutive and end at `epoch - 1`.
+    unacked: VecDeque<Box<RecvContext>>,
+    /// Initiator only: receive-only tip of the Responder's superseded branch, kept until the
+    /// Responder is seen back on our own key schedule.
+    superseded: Option<Box<RecvContext>>,
 }
 
 impl QryptonSession {
@@ -413,6 +550,9 @@ impl QryptonSession {
             epoch: 0,
             send_counter: 0,
             recv_counter: 0,
+            is_initiator: false,
+            unacked: VecDeque::new(),
+            superseded: None,
         };
         Ok((session, response))
     }
@@ -424,6 +564,10 @@ impl QryptonSession {
     }
 
     /// Current PQ KEM ratchet epoch number.
+    ///
+    /// It grows by one with every KEM ratchet step sent or received. The one exception is a
+    /// Responder whose own unacknowledged steps are superseded by a crossing Initiator step:
+    /// its epoch then moves to the Initiator's, which can be lower than before.
     #[must_use]
     pub const fn epoch(&self) -> u64 {
         self.epoch
@@ -477,20 +621,33 @@ impl QryptonSession {
     }
 
     /// Perform a full **Hybrid PQ KEM Ratchet Step** (X25519 + ML-KEM-1024) and encrypt
-    /// `plaintext` under the newly ratcheted epoch, wiping the previous root, chain, and
-    /// ephemeral decapsulation keys.
+    /// `plaintext` under the newly ratcheted epoch, replacing the root, chain, and ephemeral
+    /// decapsulation keys.
+    ///
+    /// The previous sending chain is wiped immediately. The previous root key, decapsulation
+    /// key and receiving chain are retained until the peer acknowledges this step, then
+    /// wiped; they are what lets frames still in flight, and a step the peer took at the same
+    /// time, be handled (see the [module documentation](self)).
     ///
     /// Wire format:
     /// `EnvelopeHeader(HybridRatchet) || 0x01 || new_epoch(8) || 0u64(8) || kem_ct(1600) || new_local_pk(1600) || aead_ct`.
     ///
     /// # Errors
-    /// Propagates CSPRNG, KEM, limit, or AEAD errors.
+    /// * [`QryptonError::LimitExceeded`] if 16 earlier steps are still unacknowledged (send
+    ///   with [`QryptonSession::encrypt_message`] until a frame the peer sent after processing
+    ///   one of them has been decrypted), or if the epoch counter is exhausted.
+    /// * Propagates CSPRNG, KEM, or AEAD errors.
+    ///
+    /// No session state changes when an error is returned.
     pub fn ratchet_send(
         &mut self,
         plaintext: &[u8],
         aad: &[u8],
         rng: &mut QryptonRng,
     ) -> Result<Vec<u8>> {
+        if self.unacked.len() >= MAX_UNACKED_RATCHETS {
+            return Err(QryptonError::LimitExceeded);
+        }
         let new_epoch = self
             .epoch
             .checked_add(1)
@@ -551,14 +708,22 @@ impl QryptonSession {
         wire.extend_from_slice(&new_pk_bytes);
         aead::encrypt_into(&msg_key, msg_nonce, plaintext, &bound_aad, &mut wire)?;
 
-        // 5. Commit rotated state & zeroize all old keys.
-        self.root_key.zeroize();
-        self.root_key = next_root;
+        // 5. Commit rotated state. The pre-step root key, decapsulation key and receive chain
+        //    are swapped (in place, never copied out) into a boxed context that lives until
+        //    the peer acknowledges this step; the old sending chain is wiped now.
+        let mut pre_step = Box::new(RecvContext {
+            epoch: self.epoch,
+            root_key: next_root,
+            local_ratchet_sk: new_local_sk,
+            recv_chain: new_recv_chain,
+            recv_counter: self.recv_counter,
+        });
+        core::mem::swap(&mut self.root_key, &mut pre_step.root_key);
+        core::mem::swap(&mut self.local_ratchet_sk, &mut pre_step.local_ratchet_sk);
+        core::mem::swap(&mut self.recv_chain, &mut pre_step.recv_chain);
+        self.unacked.push_back(pre_step);
         self.send_chain.zeroize();
         self.send_chain = send_chain_after_0;
-        self.recv_chain.zeroize();
-        self.recv_chain = new_recv_chain;
-        self.local_ratchet_sk = new_local_sk;
         self.epoch = new_epoch;
         self.send_counter = 1;
         self.recv_counter = 0;
@@ -567,11 +732,17 @@ impl QryptonSession {
 
     /// Authenticate and decrypt either a symmetric-ratchet or PQ KEM-ratchet frame.
     ///
+    /// A frame is accepted if it continues the current epoch, the epoch before one of our own
+    /// unacknowledged KEM ratchet steps (frames in flight, or a step the peer took at the same
+    /// time as ours), or the peer's superseded branch; see the [module documentation](self).
+    ///
     /// State updates are strictly **atomic**: if authentication fails for any reason,
     /// no keys, epochs, or counters are mutated.
     ///
     /// # Errors
     /// Propagates framing, suite, encoding, or [`QryptonError::AuthenticationFailed`] errors.
+    /// A frame that is replayed, or that arrives before an earlier frame from the same peer,
+    /// also fails with [`QryptonError::AuthenticationFailed`].
     pub fn decrypt_message(&mut self, wire: &[u8], aad: &[u8]) -> Result<QryptonPlaintext> {
         let (header, hdr_bytes, payload) = EnvelopeHeader::split_frame(wire)?;
         if header.suite != CipherSuite::HybridRatchet {
@@ -597,99 +768,361 @@ impl QryptonSession {
 
         match flag {
             FLAG_SYMMETRIC => {
-                if wire_epoch != self.epoch || wire_counter != self.recv_counter {
-                    return Err(QryptonError::AuthenticationFailed);
-                }
-                let ct = QryptonCiphertext::from_bytes(body)?;
-                let (msg_key, expected_nonce, next_recv_chain) = derive_message_step(
-                    &self.recv_chain,
-                    &self.session_id,
-                    wire_epoch,
-                    wire_counter,
-                )?;
-                let bound_aad = kdf::sha3_256_lp(&[
-                    b"QRYPTON-RATCHET-AAD-v1",
-                    &self.session_id,
-                    hdr_bytes,
-                    &[FLAG_SYMMETRIC],
-                    &wire_epoch.to_be_bytes(),
-                    &wire_counter.to_be_bytes(),
-                    aad,
-                ]);
-
-                let pt = aead::decrypt_expecting_nonce(&msg_key, ct, &expected_nonce, &bound_aad)?;
-
-                // Commit atomically only after full authentication.
-                self.recv_chain.zeroize();
-                self.recv_chain = next_recv_chain;
-                self.recv_counter = wire_counter
-                    .checked_add(1)
-                    .ok_or(QryptonError::LimitExceeded)?;
-                Ok(pt)
+                self.receive_symmetric(hdr_bytes, wire_epoch, wire_counter, body, aad)
             }
             FLAG_KEM_RATCHET => {
-                let expected_epoch = self
-                    .epoch
-                    .checked_add(1)
-                    .ok_or(QryptonError::LimitExceeded)?;
-                if wire_epoch != expected_epoch || wire_counter != 0 {
-                    return Err(QryptonError::AuthenticationFailed);
-                }
-                let kem_and_pk_len = KEM_CIPHERTEXT_LEN + PUBLIC_KEY_LEN;
-                if body.len() < kem_and_pk_len {
-                    return Err(QryptonError::InvalidLength);
-                }
-                let (kem_ct_slice, rest) = body.split_at(KEM_CIPHERTEXT_LEN);
-                let (new_pk_slice, aead_slice) = rest.split_at(PUBLIC_KEY_LEN);
-
-                let kem_ct = QryptonKemCiphertext::from_bytes(kem_ct_slice)?;
-                let new_peer_pk = QryptonPublicKey::from_bytes(new_pk_slice)?;
-                let ct = QryptonCiphertext::from_bytes(aead_slice)?;
-
-                let ss_ratchet = kem::decapsulate_for_suite(
-                    CipherSuite::HybridRatchet,
-                    &self.local_ratchet_sk,
-                    &kem_ct,
-                )?;
-                let (next_root, new_recv_chain, new_send_chain) = derive_kem_ratchet_keys(
-                    &self.root_key,
-                    &ss_ratchet,
-                    &self.session_id,
-                    wire_epoch,
-                    &new_peer_pk,
-                )?;
-                let (msg_key, expected_nonce, recv_chain_after_0) =
-                    derive_message_step(&new_recv_chain, &self.session_id, wire_epoch, 0)?;
-
-                let bound_aad = kdf::sha3_256_lp(&[
-                    b"QRYPTON-RATCHET-AAD-v1",
-                    &self.session_id,
-                    hdr_bytes,
-                    &[FLAG_KEM_RATCHET],
-                    &wire_epoch.to_be_bytes(),
-                    &0u64.to_be_bytes(),
-                    kem_ct_slice,
-                    new_pk_slice,
-                    aad,
-                ]);
-
-                let pt = aead::decrypt_expecting_nonce(&msg_key, ct, &expected_nonce, &bound_aad)?;
-
-                // Commit rotated epoch atomically only after full authentication.
-                self.root_key.zeroize();
-                self.root_key = next_root;
-                self.recv_chain.zeroize();
-                self.recv_chain = recv_chain_after_0;
-                self.send_chain.zeroize();
-                self.send_chain = new_send_chain;
-                self.peer_ratchet_pk = new_peer_pk;
-                self.epoch = wire_epoch;
-                self.recv_counter = 1;
-                self.send_counter = 0;
-                Ok(pt)
+                self.receive_kem_ratchet(hdr_bytes, wire_epoch, wire_counter, body, aad)
             }
             _ => Err(QryptonError::InvalidEncoding),
         }
+    }
+
+    /// Handle a symmetric-ratchet frame. Mutates nothing unless the frame authenticates.
+    fn receive_symmetric(
+        &mut self,
+        hdr_bytes: &[u8; ENVELOPE_HEADER_LEN],
+        wire_epoch: u64,
+        wire_counter: u64,
+        body: &[u8],
+        aad: &[u8],
+    ) -> Result<QryptonPlaintext> {
+        // Receive chains the frame could continue: at most one on our own key schedule
+        // (retained epochs are all older than the current one), plus the superseded branch.
+        let main = if wire_epoch == self.epoch {
+            (wire_counter == self.recv_counter).then_some(MainSlot::Head)
+        } else {
+            self.unacked
+                .iter()
+                .position(|ctx| ctx.epoch == wire_epoch && ctx.recv_counter == wire_counter)
+                .map(MainSlot::Unacked)
+        };
+        let on_superseded = self
+            .superseded
+            .as_deref()
+            .is_some_and(|ctx| ctx.epoch == wire_epoch && ctx.recv_counter == wire_counter);
+        if main.is_none() && !on_superseded {
+            return Err(QryptonError::AuthenticationFailed);
+        }
+
+        let ct = QryptonCiphertext::from_bytes(body)?;
+        let bound_aad = kdf::sha3_256_lp(&[
+            b"QRYPTON-RATCHET-AAD-v1",
+            &self.session_id,
+            hdr_bytes,
+            &[FLAG_SYMMETRIC],
+            &wire_epoch.to_be_bytes(),
+            &wire_counter.to_be_bytes(),
+            aad,
+        ]);
+
+        match (main, on_superseded) {
+            (Some(slot), false) => {
+                self.open_main_symmetric(slot, wire_epoch, wire_counter, ct, &bound_aad)
+            }
+            (None, _) => self.open_superseded_symmetric(wire_epoch, wire_counter, ct, &bound_aad),
+            (Some(slot), true) => {
+                let on_main = self.open_main_symmetric(
+                    slot,
+                    wire_epoch,
+                    wire_counter,
+                    ct.clone(),
+                    &bound_aad,
+                );
+                match on_main {
+                    Ok(plaintext) => Ok(plaintext),
+                    Err(main_err) => self
+                        .open_superseded_symmetric(wire_epoch, wire_counter, ct, &bound_aad)
+                        .map_err(|_| main_err),
+                }
+            }
+        }
+    }
+
+    /// Handle a KEM-ratchet frame. Mutates nothing unless the frame authenticates.
+    fn receive_kem_ratchet(
+        &mut self,
+        hdr_bytes: &[u8; ENVELOPE_HEADER_LEN],
+        wire_epoch: u64,
+        wire_counter: u64,
+        body: &[u8],
+        aad: &[u8],
+    ) -> Result<QryptonPlaintext> {
+        let successor_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(QryptonError::LimitExceeded)?;
+        if wire_counter != 0 {
+            return Err(QryptonError::AuthenticationFailed);
+        }
+        // States the step could have been taken from: our current one (the ordinary case),
+        // the one before an unacknowledged step of our own (the two steps cross), or the tip
+        // of the peer's superseded branch.
+        let main = if wire_epoch == successor_epoch {
+            Some(MainSlot::Head)
+        } else {
+            self.unacked
+                .iter()
+                .position(|ctx| ctx.epoch.checked_add(1) == Some(wire_epoch))
+                .map(MainSlot::Unacked)
+        };
+        let on_superseded = self
+            .superseded
+            .as_deref()
+            .is_some_and(|ctx| ctx.epoch.checked_add(1) == Some(wire_epoch));
+        if main.is_none() && !on_superseded {
+            return Err(QryptonError::AuthenticationFailed);
+        }
+
+        let kem_and_pk_len = KEM_CIPHERTEXT_LEN + PUBLIC_KEY_LEN;
+        if body.len() < kem_and_pk_len {
+            return Err(QryptonError::InvalidLength);
+        }
+        let (kem_ct_slice, rest) = body.split_at(KEM_CIPHERTEXT_LEN);
+        let (new_pk_slice, aead_slice) = rest.split_at(PUBLIC_KEY_LEN);
+
+        let kem_ct = QryptonKemCiphertext::from_bytes(kem_ct_slice)?;
+        let new_peer_pk = QryptonPublicKey::from_bytes(new_pk_slice)?;
+        let ct = QryptonCiphertext::from_bytes(aead_slice)?;
+        let bound_aad = kdf::sha3_256_lp(&[
+            b"QRYPTON-RATCHET-AAD-v1",
+            &self.session_id,
+            hdr_bytes,
+            &[FLAG_KEM_RATCHET],
+            &wire_epoch.to_be_bytes(),
+            &0u64.to_be_bytes(),
+            kem_ct_slice,
+            new_pk_slice,
+            aad,
+        ]);
+        let frame = KemRatchetFrame {
+            epoch: wire_epoch,
+            kem_ct,
+            new_peer_pk,
+            bound_aad,
+        };
+
+        match (main, on_superseded) {
+            (Some(slot), false) => self.open_main_kem(slot, &frame, ct),
+            (None, _) => self.open_superseded_kem(&frame, ct),
+            (Some(slot), true) => match self.open_main_kem(slot, &frame, ct.clone()) {
+                Ok(plaintext) => Ok(plaintext),
+                Err(main_err) => self.open_superseded_kem(&frame, ct).map_err(|_| main_err),
+            },
+        }
+    }
+
+    /// Open a symmetric frame on our own key schedule and commit the advanced receive chain.
+    fn open_main_symmetric(
+        &mut self,
+        slot: MainSlot,
+        epoch: u64,
+        counter: u64,
+        ct: QryptonCiphertext,
+        bound_aad: &[u8],
+    ) -> Result<QryptonPlaintext> {
+        let next_counter = counter.checked_add(1).ok_or(QryptonError::LimitExceeded)?;
+        let plaintext = match slot {
+            MainSlot::Head => {
+                let (plaintext, next_chain) = open_symmetric_frame(
+                    &self.recv_chain,
+                    &self.session_id,
+                    epoch,
+                    counter,
+                    ct,
+                    bound_aad,
+                )?;
+                // Commit atomically only after full authentication.
+                self.recv_chain.zeroize();
+                self.recv_chain = next_chain;
+                self.recv_counter = next_counter;
+                plaintext
+            }
+            MainSlot::Unacked(index) => {
+                let ctx = self
+                    .unacked
+                    .get_mut(index)
+                    .ok_or(QryptonError::InvalidState)?;
+                let (plaintext, next_chain) = open_symmetric_frame(
+                    &ctx.recv_chain,
+                    &self.session_id,
+                    epoch,
+                    counter,
+                    ct,
+                    bound_aad,
+                )?;
+                ctx.recv_chain.zeroize();
+                ctx.recv_chain = next_chain;
+                ctx.recv_counter = next_counter;
+                plaintext
+            }
+        };
+        self.acknowledge(epoch);
+        Ok(plaintext)
+    }
+
+    /// Open a symmetric frame on the peer's superseded branch and advance that branch.
+    fn open_superseded_symmetric(
+        &mut self,
+        epoch: u64,
+        counter: u64,
+        ct: QryptonCiphertext,
+        bound_aad: &[u8],
+    ) -> Result<QryptonPlaintext> {
+        let next_counter = counter.checked_add(1).ok_or(QryptonError::LimitExceeded)?;
+        let branch = self
+            .superseded
+            .as_deref_mut()
+            .ok_or(QryptonError::AuthenticationFailed)?;
+        let (plaintext, next_chain) = open_symmetric_frame(
+            &branch.recv_chain,
+            &self.session_id,
+            epoch,
+            counter,
+            ct,
+            bound_aad,
+        )?;
+        branch.recv_chain.zeroize();
+        branch.recv_chain = next_chain;
+        branch.recv_counter = next_counter;
+        Ok(plaintext)
+    }
+
+    /// Open a KEM-ratchet frame as a step from a state on our own key schedule and commit it.
+    fn open_main_kem(
+        &mut self,
+        slot: MainSlot,
+        frame: &KemRatchetFrame,
+        ct: QryptonCiphertext,
+    ) -> Result<QryptonPlaintext> {
+        let index = match slot {
+            MainSlot::Head => {
+                let step = open_kem_step(
+                    &self.root_key,
+                    &self.local_ratchet_sk,
+                    &self.session_id,
+                    frame,
+                    ct,
+                )?;
+                // The peer stepped from our current state, so it has processed every step of
+                // ours and nothing retained can be needed again.
+                self.unacked.clear();
+                self.superseded = None;
+                return Ok(self.adopt_peer_step(step, frame));
+            }
+            MainSlot::Unacked(index) => index,
+        };
+
+        // The peer stepped from the state before one of our own unacknowledged steps: the two
+        // steps cross.
+        let base = self.unacked.get(index).ok_or(QryptonError::InvalidState)?;
+        let step = open_kem_step(
+            &base.root_key,
+            &base.local_ratchet_sk,
+            &self.session_id,
+            frame,
+            ct,
+        )?;
+
+        // The peer had reached that state, which acknowledges every earlier step of ours and
+        // means it has left any branch that was superseded before.
+        self.unacked.drain(..index);
+        self.superseded = None;
+        let Some(mut base) = self.unacked.pop_front() else {
+            return Err(QryptonError::InvalidState);
+        };
+
+        if self.is_initiator {
+            // Our step wins and our state stays as it is. Follow the peer's branch,
+            // receive-only, until the peer adopts our step; `base` keeps the decapsulation
+            // key the peer still encapsulates to on that branch.
+            let OpenedKemStep {
+                plaintext,
+                next_root,
+                recv_chain,
+                send_chain: _,
+            } = step;
+            base.epoch = frame.epoch;
+            base.root_key.zeroize();
+            base.root_key = next_root;
+            base.recv_chain.zeroize();
+            base.recv_chain = recv_chain;
+            base.recv_counter = 1;
+            self.superseded = Some(base);
+            Ok(plaintext)
+        } else {
+            // The peer's step wins: return to the state before our own crossing steps (the
+            // peer still holds the public half of that decapsulation key) and adopt its step.
+            core::mem::swap(&mut self.local_ratchet_sk, &mut base.local_ratchet_sk);
+            self.unacked.clear();
+            drop(base);
+            Ok(self.adopt_peer_step(step, frame))
+        }
+    }
+
+    /// Open a KEM-ratchet frame as a further step on the peer's superseded branch.
+    fn open_superseded_kem(
+        &mut self,
+        frame: &KemRatchetFrame,
+        ct: QryptonCiphertext,
+    ) -> Result<QryptonPlaintext> {
+        let branch = self
+            .superseded
+            .as_deref_mut()
+            .ok_or(QryptonError::AuthenticationFailed)?;
+        let OpenedKemStep {
+            plaintext,
+            next_root,
+            recv_chain,
+            send_chain: _,
+        } = open_kem_step(
+            &branch.root_key,
+            &branch.local_ratchet_sk,
+            &self.session_id,
+            frame,
+            ct,
+        )?;
+        branch.epoch = frame.epoch;
+        branch.root_key.zeroize();
+        branch.root_key = next_root;
+        branch.recv_chain.zeroize();
+        branch.recv_chain = recv_chain;
+        branch.recv_counter = 1;
+        Ok(plaintext)
+    }
+
+    /// Commit a fully authenticated peer KEM ratchet step as our new current state.
+    fn adopt_peer_step(
+        &mut self,
+        step: OpenedKemStep,
+        frame: &KemRatchetFrame,
+    ) -> QryptonPlaintext {
+        let OpenedKemStep {
+            plaintext,
+            next_root,
+            recv_chain,
+            send_chain,
+        } = step;
+        self.root_key.zeroize();
+        self.root_key = next_root;
+        self.recv_chain.zeroize();
+        self.recv_chain = recv_chain;
+        self.send_chain.zeroize();
+        self.send_chain = send_chain;
+        self.peer_ratchet_pk = frame.new_peer_pk.clone();
+        self.epoch = frame.epoch;
+        self.recv_counter = 1;
+        self.send_counter = 0;
+        plaintext
+    }
+
+    /// Record that the peer has reached `epoch` on our key schedule. Frames arrive in order,
+    /// so it can no longer send from the state before any of our steps below that epoch, nor
+    /// from a superseded branch: wipe both.
+    fn acknowledge(&mut self, epoch: u64) {
+        while self.unacked.front().is_some_and(|ctx| ctx.epoch < epoch) {
+            self.unacked.pop_front();
+        }
+        self.superseded = None;
     }
 }
 
@@ -1016,6 +1449,86 @@ mod tests {
         );
         assert_eq!(alice.epoch(), 2);
         assert_eq!(bob.epoch(), 2);
+        Ok(())
+    }
+
+    fn session_pair(rng: &mut QryptonRng) -> Result<(QryptonSession, QryptonSession)> {
+        let (bob_sk, bob_pk) = kem::generate_keypair(rng)?;
+        let (pending, init) = QryptonSession::initiate(&bob_pk, b"retained-state", rng)?;
+        let (bob, resp) = QryptonSession::respond(&bob_sk, &init, b"retained-state", rng)?;
+        Ok((pending.finish(&resp)?, bob))
+    }
+
+    #[test]
+    fn pre_step_state_is_wiped_as_soon_as_the_peer_acknowledges() -> Result<()> {
+        let mut rng = QryptonRng::new()?;
+        let (mut alice, mut bob) = session_pair(&mut rng)?;
+        assert!(alice.is_initiator && !bob.is_initiator);
+
+        // Two unacknowledged steps retain two pre-step states, oldest first.
+        let step1 = alice.ratchet_send(b"s1", b"", &mut rng)?;
+        let step2 = alice.ratchet_send(b"s2", b"", &mut rng)?;
+        let epochs: Vec<u64> = alice.unacked.iter().map(|ctx| ctx.epoch).collect();
+        assert_eq!(epochs, [0, 1]);
+
+        // A reply from epoch 1 proves Bob processed step 1 only: the epoch-0 state goes, the
+        // epoch-1 state stays because Bob may still send from it.
+        bob.decrypt_message(&step1, b"")?;
+        let reply = bob.encrypt_message(b"r1", b"")?;
+        assert_eq!(alice.decrypt_message(&reply, b"")?.as_slice(), b"r1");
+        let epochs: Vec<u64> = alice.unacked.iter().map(|ctx| ctx.epoch).collect();
+        assert_eq!(epochs, [1]);
+
+        // A reply from the current epoch releases everything.
+        bob.decrypt_message(&step2, b"")?;
+        let reply = bob.encrypt_message(b"r2", b"")?;
+        assert_eq!(alice.decrypt_message(&reply, b"")?.as_slice(), b"r2");
+        assert!(alice.unacked.is_empty() && alice.superseded.is_none());
+        assert!(bob.unacked.is_empty() && bob.superseded.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn crossing_steps_resolve_to_the_initiator_and_release_retained_state() -> Result<()> {
+        let mut rng = QryptonRng::new()?;
+        let (mut alice, mut bob) = session_pair(&mut rng)?;
+
+        let from_alice = alice.ratchet_send(b"a", b"", &mut rng)?;
+        let from_bob = bob.ratchet_send(b"b", b"", &mut rng)?;
+        let bob_fork_msg = bob.encrypt_message(b"b-fork", b"")?;
+        let alice_root = *alice.root_key.expose();
+        assert_ne!(alice_root, *bob.root_key.expose());
+
+        // Initiator: keeps its own state, turns the pre-step state into a receive-only view
+        // of the Responder's branch, and reads the Responder's frames through it.
+        assert_eq!(alice.decrypt_message(&from_bob, b"")?.as_slice(), b"b");
+        assert_eq!(*alice.root_key.expose(), alice_root);
+        assert!(alice.unacked.is_empty());
+        assert_eq!(alice.superseded.as_ref().map(|ctx| ctx.epoch), Some(1));
+        assert_eq!(
+            alice.decrypt_message(&bob_fork_msg, b"")?.as_slice(),
+            b"b-fork"
+        );
+        assert_eq!(alice.epoch(), 1);
+
+        // Responder: rolls back and adopts the Initiator's step, retaining nothing.
+        assert_eq!(bob.decrypt_message(&from_alice, b"")?.as_slice(), b"a");
+        assert_eq!(*bob.root_key.expose(), alice_root);
+        assert!(bob.unacked.is_empty() && bob.superseded.is_none());
+        assert_eq!((bob.epoch(), bob.send_counter, bob.recv_counter), (1, 0, 1));
+
+        // The Responder's first frame on the shared schedule releases the Initiator's view.
+        let converged = bob.encrypt_message(b"b-main", b"")?;
+        assert_eq!(
+            alice.decrypt_message(&converged, b"")?.as_slice(),
+            b"b-main"
+        );
+        assert!(alice.superseded.is_none());
+
+        // The Responder's restored decapsulation key is the one the Initiator still targets.
+        let next = alice.ratchet_send(b"a2", b"", &mut rng)?;
+        assert_eq!(bob.decrypt_message(&next, b"")?.as_slice(), b"a2");
+        assert_eq!((alice.epoch(), bob.epoch()), (2, 2));
         Ok(())
     }
 }

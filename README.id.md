@@ -81,6 +81,7 @@ Lihat spesifikasi diagram lengkap pada [README.md (English)](README.md#2-cryptog
 - **Key-Committing AEAD (`CMT-4`)**: `XChaCha20-Poly1305` (nonce 24 B) + `commit_tag` 32 B SHA3-256 + `subkey` unik per nonce (`aead::seal`/`aead::open` & STREAM).
 - **Hybrid Signatures & Auth**: `Ed25519 (64 B) + ML-DSA-87 (4627 B)` dengan verifikasi **AND non-short-circuiting**, BUFF key binding, `seal_stream_authenticated` (`0x0005`), dan mutually authenticated handshake (`initiate_authenticated`).
 - **Wire Format (`"QRYP"`)**: Suite `0x0001..0x0005` (`0x0001 Anon`, `0x0002 Signcrypted`, `0x0003 Stream`, `0x0004 Ratchet`, `0x0005 AuthStream`).
+- **PQ Double Ratchet (`0x0004`)**: kedua peer boleh memanggil `ratchet_send` kapan saja. Jika keduanya melakukan KEM ratchet dari epoch yang sama, langkah **Initiator** yang menang: Responder kembali ke state sebelum langkahnya lalu mengadopsi langkah Initiator, dan tidak ada frame yang hilang. Maksimal **16** langkah yang belum di-acknowledge peer (selebihnya `LimitExceeded` tanpa mengubah state), dan frame wajib diterima **berurutan per arah** (tidak ada *skipped-message window*). Format wire dan signature API tidak berubah; detail di [README.md §2.D](README.md#d-pq-double-ratchet-session-0x0004-kem-steps-simultaneous-ratchets--delivery-order).
 
 ---
 

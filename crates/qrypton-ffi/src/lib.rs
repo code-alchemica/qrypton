@@ -2196,6 +2196,9 @@ pub unsafe extern "C" fn qrypton_session_id(
 
 /// Read the current PQ KEM ratchet epoch number.
 ///
+/// The epoch grows by one per KEM ratchet step sent or received. It can move back on the
+/// Responder when its own unacknowledged steps are superseded by a crossing Initiator step.
+///
 /// # Safety
 /// `session` and `out_epoch` must be valid non-NULL pointers.
 #[unsafe(no_mangle)]
@@ -2237,6 +2240,13 @@ pub unsafe extern "C" fn qrypton_session_encrypt(
 
 /// Perform a full X25519 + ML-KEM-1024 KEM ratchet step (PCS) and encrypt `plaintext`.
 ///
+/// Either peer may call this at any time. If both step from the same epoch, the Initiator's
+/// step wins and the Responder adopts it when the frames are decrypted; no frame is lost.
+///
+/// Returns [`QRYPTON_ERR_LIMIT_EXCEEDED`], changing nothing, while 16 earlier steps of this
+/// peer are still unacknowledged: use [`qrypton_session_encrypt`] until a frame the peer sent
+/// after processing one of them has been decrypted.
+///
 /// # Safety
 /// All pointers must be valid; `out_wire` must be freed via [`qrypton_buffer_free`].
 #[unsafe(no_mangle)]
@@ -2261,6 +2271,10 @@ pub unsafe extern "C" fn qrypton_session_ratchet_send(
 }
 
 /// Decrypt either a symmetric-ratchet or PQ KEM-ratchet frame atomically into a zeroizing buffer.
+///
+/// Frames must be passed in the order the peer produced them. A replayed frame, or one that
+/// arrives ahead of an earlier frame, returns [`QRYPTON_ERR_AUTHENTICATION_FAILED`] and leaves
+/// the session unchanged.
 ///
 /// # Safety
 /// All pointers must be valid; `out_plaintext` must be freed via [`qrypton_buffer_free`].

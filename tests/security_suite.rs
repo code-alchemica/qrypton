@@ -145,6 +145,388 @@ fn e2e_pq_double_ratchet_forward_secrecy_and_pcs() -> Result<()> {
     Ok(())
 }
 
+/// Establish an anonymous-handshake session pair `(alice = initiator, bob = responder)`.
+fn established_session_pair(
+    ctx: &[u8],
+    rng: &mut QryptonRng,
+) -> Result<(QryptonSession, QryptonSession)> {
+    let (bob_sk, bob_pk) = kem::generate_keypair(rng)?;
+    let (pending, init) = QryptonSession::initiate(&bob_pk, ctx, rng)?;
+    let (bob, resp) = QryptonSession::respond(&bob_sk, &init, ctx, rng)?;
+    let alice = pending.finish(&resp)?;
+    assert_eq!(alice.session_id(), bob.session_id());
+    Ok((alice, bob))
+}
+
+/// Regression: both peers perform a PQ KEM ratchet step before either has processed the
+/// other's ratchet frame. The session must survive: both crossing frames decrypt, and
+/// ordinary traffic keeps flowing in both directions afterwards.
+#[test]
+fn simultaneous_kem_ratchet_does_not_desynchronize_session() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let (mut alice, mut bob) = established_session_pair(b"simultaneous-ratchet", &mut rng)?;
+
+    // Warm up both directions so the crossing happens mid-session, not at counter 0.
+    let warm_a = alice.encrypt_message(b"warm-a", b"w")?;
+    assert_eq!(bob.decrypt_message(&warm_a, b"w")?.as_slice(), b"warm-a");
+    let warm_b = bob.encrypt_message(b"warm-b", b"w")?;
+    assert_eq!(alice.decrypt_message(&warm_b, b"w")?.as_slice(), b"warm-b");
+
+    // Both sides ratchet before seeing the other's frame; the frames cross on the wire.
+    let from_alice = alice.ratchet_send(b"alice-crossing-ratchet", b"xa", &mut rng)?;
+    let from_bob = bob.ratchet_send(b"bob-crossing-ratchet", b"xb", &mut rng)?;
+
+    assert_eq!(
+        bob.decrypt_message(&from_alice, b"xa")?.as_slice(),
+        b"alice-crossing-ratchet"
+    );
+    assert_eq!(
+        alice.decrypt_message(&from_bob, b"xb")?.as_slice(),
+        b"bob-crossing-ratchet"
+    );
+
+    // Ordinary symmetric-ratchet traffic must keep working in both directions.
+    for round in 0u32..3 {
+        let a_msg = format!("alice-after-crossing-{round}");
+        let wire = alice.encrypt_message(a_msg.as_bytes(), b"post")?;
+        assert_eq!(
+            bob.decrypt_message(&wire, b"post")?.as_slice(),
+            a_msg.as_bytes()
+        );
+        let b_msg = format!("bob-after-crossing-{round}");
+        let wire = bob.encrypt_message(b_msg.as_bytes(), b"post")?;
+        assert_eq!(
+            alice.decrypt_message(&wire, b"post")?.as_slice(),
+            b_msg.as_bytes()
+        );
+    }
+
+    // A later, uncontended KEM ratchet step must still work in each direction.
+    let next_a = alice.ratchet_send(b"alice-next-ratchet", b"na", &mut rng)?;
+    assert_eq!(
+        bob.decrypt_message(&next_a, b"na")?.as_slice(),
+        b"alice-next-ratchet"
+    );
+    let next_b = bob.ratchet_send(b"bob-next-ratchet", b"nb", &mut rng)?;
+    assert_eq!(
+        alice.decrypt_message(&next_b, b"nb")?.as_slice(),
+        b"bob-next-ratchet"
+    );
+    assert_eq!(alice.epoch(), bob.epoch());
+    Ok(())
+}
+
+/// Frames sent before, between and after crossing KEM ratchet steps all decrypt when each
+/// direction is delivered in order: nothing in flight is lost on either side.
+#[test]
+fn crossing_kem_ratchets_deliver_every_in_flight_frame() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let (mut alice, mut bob) = established_session_pair(b"crossing-in-flight", &mut rng)?;
+    let aad = b"in-flight";
+
+    // Alice (Initiator): old-epoch message, two KEM steps, messages after each.
+    let to_bob: Vec<(Vec<u8>, &[u8])> = vec![
+        (alice.encrypt_message(b"a-epoch0", aad)?, b"a-epoch0"),
+        (alice.ratchet_send(b"a-step1", aad, &mut rng)?, b"a-step1"),
+        (alice.encrypt_message(b"a-after1", aad)?, b"a-after1"),
+        (alice.ratchet_send(b"a-step2", aad, &mut rng)?, b"a-step2"),
+        (alice.encrypt_message(b"a-after2", aad)?, b"a-after2"),
+    ];
+    // Bob (Responder) does the same without having seen any of it: his steps are superseded.
+    let to_alice: Vec<(Vec<u8>, &[u8])> = vec![
+        (bob.encrypt_message(b"b-epoch0", aad)?, b"b-epoch0"),
+        (bob.ratchet_send(b"b-step1", aad, &mut rng)?, b"b-step1"),
+        (bob.encrypt_message(b"b-after1", aad)?, b"b-after1"),
+        (bob.ratchet_send(b"b-step2", aad, &mut rng)?, b"b-step2"),
+        (bob.encrypt_message(b"b-after2", aad)?, b"b-after2"),
+    ];
+    assert_eq!((alice.epoch(), bob.epoch()), (2, 2));
+
+    for (wire, expected) in &to_alice {
+        assert_eq!(alice.decrypt_message(wire, aad)?.as_slice(), *expected);
+    }
+    // Alice's own steps won, so following Bob's superseded branch left her epoch alone.
+    assert_eq!(alice.epoch(), 2);
+    for (wire, expected) in &to_bob {
+        assert_eq!(bob.decrypt_message(wire, aad)?.as_slice(), *expected);
+    }
+    assert_eq!(bob.epoch(), 2);
+
+    // Both peers are on the Initiator's key schedule again.
+    let wire = bob.encrypt_message(b"b-converged", aad)?;
+    assert_eq!(
+        alice.decrypt_message(&wire, aad)?.as_slice(),
+        b"b-converged"
+    );
+    let wire = alice.encrypt_message(b"a-converged", aad)?;
+    assert_eq!(bob.decrypt_message(&wire, aad)?.as_slice(), b"a-converged");
+
+    // Bob's next step is an ordinary one and is what restores his post-compromise healing.
+    let wire = bob.ratchet_send(b"b-step3", aad, &mut rng)?;
+    assert_eq!(alice.decrypt_message(&wire, aad)?.as_slice(), b"b-step3");
+    assert_eq!((alice.epoch(), bob.epoch()), (3, 3));
+    Ok(())
+}
+
+/// Crossing KEM ratchet frames stay fully authenticated: tampering, replay and reflection are
+/// rejected without disturbing the session, and the genuine frames still resolve the crossing.
+#[test]
+fn crossing_kem_ratchet_frames_resist_tamper_replay_and_reflection() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+    let (mut alice, mut bob) = established_session_pair(b"crossing-adversarial", &mut rng)?;
+
+    let from_alice = alice.ratchet_send(b"alice-step", b"xa", &mut rng)?;
+    let from_bob = bob.ratchet_send(b"bob-step", b"xb", &mut rng)?;
+    let denied = Some(QryptonError::AuthenticationFailed);
+
+    // A frame reflected to its own sender is not a valid step from any state it holds.
+    assert_eq!(alice.decrypt_message(&from_alice, b"xa").err(), denied);
+    assert_eq!(bob.decrypt_message(&from_bob, b"xb").err(), denied);
+
+    // One flipped bit in the AEAD body, the KEM ciphertext, or the advertised public key, a
+    // rewritten epoch, and a wrong AAD all fail on both the winning and the superseded side.
+    let kem_ct_at = ENVELOPE_HEADER_LEN + 17;
+    let new_pk_at = kem_ct_at + KEM_CIPHERTEXT_LEN;
+    let epoch_low_byte = ENVELOPE_HEADER_LEN + 8;
+    for (receiver, wire, aad) in [
+        (&mut bob, &from_alice, b"xa"),
+        (&mut alice, &from_bob, b"xb"),
+    ] {
+        for at in [wire.len() - 1, kem_ct_at, new_pk_at + 40, epoch_low_byte] {
+            let mut bad = wire.clone();
+            if let Some(byte) = bad.get_mut(at) {
+                *byte ^= 0x01;
+            }
+            assert!(receiver.decrypt_message(&bad, aad).is_err());
+        }
+        assert_eq!(receiver.decrypt_message(wire, b"zz").err(), denied);
+        assert_eq!(receiver.epoch(), 1);
+    }
+
+    // The untouched frames still resolve the crossing, exactly once each.
+    assert_eq!(
+        bob.decrypt_message(&from_alice, b"xa")?.as_slice(),
+        b"alice-step"
+    );
+    assert_eq!(
+        alice.decrypt_message(&from_bob, b"xb")?.as_slice(),
+        b"bob-step"
+    );
+    assert_eq!(bob.decrypt_message(&from_alice, b"xa").err(), denied);
+    assert_eq!(alice.decrypt_message(&from_bob, b"xb").err(), denied);
+
+    // Replaying them after the peers have converged changes nothing either.
+    let wire = bob.encrypt_message(b"bob-converged", b"c")?;
+    assert_eq!(
+        alice.decrypt_message(&wire, b"c")?.as_slice(),
+        b"bob-converged"
+    );
+    assert_eq!(alice.decrypt_message(&from_bob, b"xb").err(), denied);
+    assert_eq!(bob.decrypt_message(&from_alice, b"xa").err(), denied);
+    let wire = alice.encrypt_message(b"alice-converged", b"c")?;
+    assert_eq!(
+        bob.decrypt_message(&wire, b"c")?.as_slice(),
+        b"alice-converged"
+    );
+    assert_eq!((alice.epoch(), bob.epoch()), (1, 1));
+    Ok(())
+}
+
+/// One peer may take up to 16 KEM ratchet steps without hearing from the other. The next one
+/// fails closed with `LimitExceeded`, leaves the session usable, and steps are possible again
+/// as soon as any frame from the peer has been decrypted. Holds for both handshake roles.
+#[test]
+fn unacknowledged_kem_ratchet_window_is_bounded_and_fails_closed() -> Result<()> {
+    const WINDOW: u64 = 16;
+    let mut rng = QryptonRng::new()?;
+
+    for sender_is_initiator in [true, false] {
+        let (alice, bob) = established_session_pair(b"ratchet-window", &mut rng)?;
+        let (mut sender, mut receiver) = if sender_is_initiator {
+            (alice, bob)
+        } else {
+            (bob, alice)
+        };
+
+        let mut in_flight = Vec::new();
+        for step in 0..WINDOW {
+            let msg = format!("unilateral-step-{step}");
+            in_flight.push((sender.ratchet_send(msg.as_bytes(), b"w", &mut rng)?, msg));
+        }
+        assert_eq!(sender.epoch(), WINDOW);
+        assert_eq!(
+            sender.ratchet_send(b"one-too-many", b"w", &mut rng).err(),
+            Some(QryptonError::LimitExceeded)
+        );
+        // Nothing moved: the epoch is unchanged and the symmetric ratchet carries on.
+        assert_eq!(sender.epoch(), WINDOW);
+        let msg = String::from("symmetric-after-refusal");
+        in_flight.push((sender.encrypt_message(msg.as_bytes(), b"w")?, msg));
+
+        for (wire, msg) in &in_flight {
+            assert_eq!(
+                receiver.decrypt_message(wire, b"w")?.as_slice(),
+                msg.as_bytes()
+            );
+        }
+        assert_eq!(receiver.epoch(), WINDOW);
+
+        // Delivery alone is not an acknowledgement; a decrypted reply from the peer is.
+        assert_eq!(
+            sender.ratchet_send(b"still-too-many", b"w", &mut rng).err(),
+            Some(QryptonError::LimitExceeded)
+        );
+        let reply = receiver.encrypt_message(b"ack", b"w")?;
+        assert_eq!(sender.decrypt_message(&reply, b"w")?.as_slice(), b"ack");
+
+        let wire = sender.ratchet_send(b"window-reopened", b"w", &mut rng)?;
+        assert_eq!(
+            receiver.decrypt_message(&wire, b"w")?.as_slice(),
+            b"window-reopened"
+        );
+        assert_eq!((sender.epoch(), receiver.epoch()), (WINDOW + 1, WINDOW + 1));
+    }
+    Ok(())
+}
+
+/// Deterministic schedule generator for the interleaving test (SplitMix64; not cryptographic).
+struct ScheduleRng(u64);
+
+impl ScheduleRng {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)).checked_rem(bound).unwrap_or(0)
+    }
+}
+
+/// One direction of an in-order, lossless transport: `(wire, aad, expected plaintext)`.
+type Link = std::collections::VecDeque<(Vec<u8>, Vec<u8>, Vec<u8>)>;
+
+/// Send one uniquely labelled message, as a KEM ratchet step when `ratchet` is set. A step
+/// refused because the unacknowledged window is full falls back to the symmetric ratchet.
+fn send_on_link(
+    sender: &mut QryptonSession,
+    link: &mut Link,
+    label: &str,
+    ratchet: bool,
+    rng: &mut QryptonRng,
+) -> Result<()> {
+    let plaintext = format!("{label}-payload").into_bytes();
+    let aad = format!("{label}-aad").into_bytes();
+    let wire = if ratchet {
+        match sender.ratchet_send(&plaintext, &aad, rng) {
+            Err(QryptonError::LimitExceeded) => sender.encrypt_message(&plaintext, &aad)?,
+            other => other?,
+        }
+    } else {
+        sender.encrypt_message(&plaintext, &aad)?
+    };
+    link.push_back((wire, aad, plaintext));
+    Ok(())
+}
+
+/// Deliver the oldest frame on `link`, if any, and require it to decrypt to what was sent.
+///
+/// A copy with one schedule-chosen bit flipped is offered first and the frame is replayed
+/// afterwards; both must be rejected, and neither may disturb the genuine delivery.
+fn deliver_from_link(
+    receiver: &mut QryptonSession,
+    link: &mut Link,
+    schedule: &mut ScheduleRng,
+    seed: u64,
+) -> Result<()> {
+    if let Some((wire, aad, plaintext)) = link.pop_front() {
+        let mut tampered = wire.clone();
+        let at = usize::try_from(schedule.below(wire.len() as u64)).unwrap_or(0);
+        if let Some(byte) = tampered.get_mut(at) {
+            *byte ^= 1 << schedule.below(8);
+        }
+        assert!(
+            receiver.decrypt_message(&tampered, &aad).is_err(),
+            "seed {seed}: frame with a flipped bit at byte {at} was accepted"
+        );
+
+        let opened = receiver.decrypt_message(&wire, &aad);
+        assert!(
+            opened.is_ok(),
+            "seed {seed}: frame failed to decrypt ({:?}), {} frames behind it",
+            opened.err(),
+            link.len()
+        );
+        assert_eq!(opened?.as_slice(), plaintext.as_slice(), "seed {seed}");
+        assert_eq!(
+            receiver.decrypt_message(&wire, &aad).err(),
+            Some(QryptonError::AuthenticationFailed),
+            "seed {seed}: replayed frame was accepted"
+        );
+    }
+    Ok(())
+}
+
+/// Model check: under arbitrary interleavings of sends, KEM ratchet steps and in-order
+/// deliveries by both peers (including repeated and nested crossings), every frame decrypts
+/// to exactly what was sent, tampered and replayed frames are rejected without side effects,
+/// and the peers always converge on one key schedule.
+#[test]
+fn arbitrary_ratchet_interleavings_never_desynchronize() -> Result<()> {
+    let mut rng = QryptonRng::new()?;
+
+    for seed in 0u64..24 {
+        let mut schedule = ScheduleRng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x5EED);
+        let (mut alice, mut bob) = established_session_pair(b"interleavings", &mut rng)?;
+        let (mut to_bob, mut to_alice) = (Link::new(), Link::new());
+
+        // Vary how chatty, how ratchet-happy and how laggy the transport is per seed, so that
+        // some runs cross on almost every step and others pile up long in-flight queues.
+        let ratchet_percent = 10 + schedule.below(45);
+        let deliver_percent = 20 + schedule.below(50);
+
+        for step in 0u32..90 {
+            let act_on_alice = schedule.below(2) == 0;
+            let deliver = schedule.below(100) < deliver_percent;
+            let ratchet = schedule.below(100) < ratchet_percent;
+            match (act_on_alice, deliver) {
+                (true, true) => {
+                    deliver_from_link(&mut alice, &mut to_alice, &mut schedule, seed)?;
+                }
+                (false, true) => {
+                    deliver_from_link(&mut bob, &mut to_bob, &mut schedule, seed)?;
+                }
+                (true, false) => {
+                    let label = format!("s{seed}-a{step}");
+                    send_on_link(&mut alice, &mut to_bob, &label, ratchet, &mut rng)?;
+                }
+                (false, false) => {
+                    let label = format!("s{seed}-b{step}");
+                    send_on_link(&mut bob, &mut to_alice, &label, ratchet, &mut rng)?;
+                }
+            }
+        }
+
+        // Quiesce: flush both directions, alternating so neither side is favoured.
+        while !to_alice.is_empty() || !to_bob.is_empty() {
+            deliver_from_link(&mut bob, &mut to_bob, &mut schedule, seed)?;
+            deliver_from_link(&mut alice, &mut to_alice, &mut schedule, seed)?;
+        }
+        assert_eq!(alice.epoch(), bob.epoch(), "seed {seed}");
+
+        // The converged session still does everything: messages and steps, both directions.
+        for (round, ratchet) in [(0u8, false), (1, true), (2, false)] {
+            let label = format!("s{seed}-final-a{round}");
+            send_on_link(&mut alice, &mut to_bob, &label, ratchet, &mut rng)?;
+            deliver_from_link(&mut bob, &mut to_bob, &mut schedule, seed)?;
+            let label = format!("s{seed}-final-b{round}");
+            send_on_link(&mut bob, &mut to_alice, &label, ratchet, &mut rng)?;
+            deliver_from_link(&mut alice, &mut to_alice, &mut schedule, seed)?;
+        }
+        assert_eq!(alice.epoch(), bob.epoch(), "seed {seed}");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 2. Bit-Flip / Tamper Resistance Tests (Every Wire Region)
 // ---------------------------------------------------------------------------

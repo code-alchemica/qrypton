@@ -34,8 +34,9 @@ pub enum QryptonError {
     EntropyFailure,
     /// An application context string was longer than 255 bytes.
     ContextTooLong,
-    /// A hard protocol limit was hit (message counter, stream chunk count,
-    /// skipped-message window, maximum payload size).
+    /// A hard protocol limit was hit (message counter, stream chunk count, maximum payload
+    /// size, or the window of unacknowledged ratchet steps: see
+    /// [`QryptonSession::ratchet_send`](crate::ratchet::QryptonSession::ratchet_send)).
     LimitExceeded,
     /// The API was used in the wrong order (e.g. stream data after the final chunk,
     /// or a stream that ended without its authenticated final chunk).
