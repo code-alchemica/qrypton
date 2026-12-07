@@ -147,6 +147,19 @@ impl fmt::Debug for HandshakeResponse {
     }
 }
 
+/// Split 96 bytes of HKDF output into three independent 32-byte self-wiping keys.
+fn split_three_keys(
+    material: &[u8; 96],
+) -> Result<(SecretBytes<32>, SecretBytes<32>, SecretBytes<32>)> {
+    let (first, rest) = material.split_at(32);
+    let (second, third) = rest.split_at(32);
+    Ok((
+        SecretBytes::try_from_slice(first)?,
+        SecretBytes::try_from_slice(second)?,
+        SecretBytes::try_from_slice(third)?,
+    ))
+}
+
 /// Derive the shared session identifier and initial `(root, i2r_chain, r2i_chain)`.
 fn derive_handshake_keys(
     responder_static_fp: &[u8; 32],
@@ -185,16 +198,7 @@ fn derive_handshake_keys(
         material.as_mut_slice(),
     )?;
 
-    let (root_s, rest) = material.split_at(32);
-    let (i2r_s, r2i_s) = rest.split_at(32);
-
-    let mut root = SecretBytes::<32>::zeroed();
-    root.expose_mut().copy_from_slice(root_s);
-    let mut i2r = SecretBytes::<32>::zeroed();
-    i2r.expose_mut().copy_from_slice(i2r_s);
-    let mut r2i = SecretBytes::<32>::zeroed();
-    r2i.expose_mut().copy_from_slice(r2i_s);
-
+    let (root, i2r, r2i) = split_three_keys(&material)?;
     Ok((session_id, root, i2r, r2i))
 }
 
@@ -222,17 +226,8 @@ fn derive_kem_ratchet_keys(
         material.as_mut_slice(),
     )?;
 
-    let (root_s, rest) = material.split_at(32);
-    let (s2p_s, p2s_s) = rest.split_at(32);
-
-    let mut next_root = SecretBytes::<32>::zeroed();
-    next_root.expose_mut().copy_from_slice(root_s);
-    let mut s2p = SecretBytes::<32>::zeroed();
-    s2p.expose_mut().copy_from_slice(s2p_s);
-    let mut p2s = SecretBytes::<32>::zeroed();
-    p2s.expose_mut().copy_from_slice(p2s_s);
-
-    Ok((next_root, s2p, p2s))
+    // (next_root, ratcheter_to_peer_chain, peer_to_ratcheter_chain)
+    split_three_keys(&material)
 }
 
 /// Derive `(msg_key, msg_nonce, next_chain_key)` from `chain_key` without mutating it yet
@@ -262,8 +257,7 @@ fn derive_message_step(
 
     let msg_key = QryptonAeadKey::try_from_slice(k_s)?;
     let msg_nonce = QryptonNonce::try_from_slice(n_s)?;
-    let mut next_chain = SecretBytes::<32>::zeroed();
-    next_chain.expose_mut().copy_from_slice(next_s);
+    let next_chain = SecretBytes::try_from_slice(next_s)?;
 
     Ok((msg_key, msg_nonce, next_chain))
 }
@@ -468,20 +462,17 @@ impl QryptonSession {
             aad,
         ]);
 
-        let ct = aead::encrypt(&msg_key, msg_nonce, plaintext, &bound_aad)?;
-        let ct_bytes = ct.to_bytes();
-
-        // Advance and immediately zeroize old sending chain key (per-message PFS).
-        self.send_chain.zeroize();
-        self.send_chain = next_chain;
-        self.send_counter = counter.checked_add(1).ok_or(QryptonError::LimitExceeded)?;
-
         let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN.saturating_add(payload_len));
         wire.extend_from_slice(&hdr_bytes);
         wire.push(FLAG_SYMMETRIC);
         wire.extend_from_slice(&epoch.to_be_bytes());
         wire.extend_from_slice(&counter.to_be_bytes());
-        wire.extend_from_slice(&ct_bytes);
+        aead::encrypt_into(&msg_key, msg_nonce, plaintext, &bound_aad, &mut wire)?;
+
+        // Advance and immediately zeroize old sending chain key (per-message PFS).
+        self.send_chain.zeroize();
+        self.send_chain = next_chain;
+        self.send_counter = counter.checked_add(1).ok_or(QryptonError::LimitExceeded)?;
         Ok(wire)
     }
 
@@ -551,8 +542,14 @@ impl QryptonSession {
             aad,
         ]);
 
-        let ct = aead::encrypt(&msg_key, msg_nonce, plaintext, &bound_aad)?;
-        let ct_bytes = ct.to_bytes();
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN.saturating_add(payload_len));
+        wire.extend_from_slice(&hdr_bytes);
+        wire.push(FLAG_KEM_RATCHET);
+        wire.extend_from_slice(&new_epoch.to_be_bytes());
+        wire.extend_from_slice(&0u64.to_be_bytes());
+        wire.extend_from_slice(&kem_ct_bytes);
+        wire.extend_from_slice(&new_pk_bytes);
+        aead::encrypt_into(&msg_key, msg_nonce, plaintext, &bound_aad, &mut wire)?;
 
         // 5. Commit rotated state & zeroize all old keys.
         self.root_key.zeroize();
@@ -565,15 +562,6 @@ impl QryptonSession {
         self.epoch = new_epoch;
         self.send_counter = 1;
         self.recv_counter = 0;
-
-        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN.saturating_add(payload_len));
-        wire.extend_from_slice(&hdr_bytes);
-        wire.push(FLAG_KEM_RATCHET);
-        wire.extend_from_slice(&new_epoch.to_be_bytes());
-        wire.extend_from_slice(&0u64.to_be_bytes());
-        wire.extend_from_slice(&kem_ct_bytes);
-        wire.extend_from_slice(&new_pk_bytes);
-        wire.extend_from_slice(&ct_bytes);
         Ok(wire)
     }
 
@@ -629,15 +617,7 @@ impl QryptonSession {
                     aad,
                 ]);
 
-                let nonce_ok = subtle::ConstantTimeEq::ct_eq(
-                    ct.nonce().as_slice(),
-                    expected_nonce.as_bytes().as_slice(),
-                );
-                let dec_res = aead::decrypt(&msg_key, &ct, &bound_aad);
-                let pt = match (bool::from(nonce_ok), dec_res) {
-                    (true, Ok(pt)) => pt,
-                    _ => return Err(QryptonError::AuthenticationFailed),
-                };
+                let pt = aead::decrypt_expecting_nonce(&msg_key, ct, &expected_nonce, &bound_aad)?;
 
                 // Commit atomically only after full authentication.
                 self.recv_chain.zeroize();
@@ -693,15 +673,7 @@ impl QryptonSession {
                     aad,
                 ]);
 
-                let nonce_ok = subtle::ConstantTimeEq::ct_eq(
-                    ct.nonce().as_slice(),
-                    expected_nonce.as_bytes().as_slice(),
-                );
-                let dec_res = aead::decrypt(&msg_key, &ct, &bound_aad);
-                let pt = match (bool::from(nonce_ok), dec_res) {
-                    (true, Ok(pt)) => pt,
-                    _ => return Err(QryptonError::AuthenticationFailed),
-                };
+                let pt = aead::decrypt_expecting_nonce(&msg_key, ct, &expected_nonce, &bound_aad)?;
 
                 // Commit rotated epoch atomically only after full authentication.
                 self.root_key.zeroize();

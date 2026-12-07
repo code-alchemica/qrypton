@@ -34,7 +34,7 @@ use crate::types::{
     QRYPTON_MAGIC, QRYPTON_VERSION, QryptonAeadKey, QryptonCiphertext, QryptonNonce,
     QryptonPlaintext, SecretBytes,
 };
-use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305};
+use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305};
 use core::fmt;
 use std::io::{Read, Write};
 use subtle::{Choice, ConstantTimeEq};
@@ -84,16 +84,41 @@ fn derive_subkey_and_aad(
     aad: &[u8],
     commit_tag: &[u8; COMMIT_TAG_LEN],
 ) -> (SecretBytes<32>, [u8; 32]) {
-    let subkey_raw = Zeroizing::new(kdf::sha3_256_lp(&[
+    let subkey = SecretBytes::from_array(kdf::sha3_256_lp(&[
         SUBKEY_DOMAIN,
         key.as_bytes(),
         nonce,
         commit_tag,
     ]));
-    let mut subkey = SecretBytes::<32>::zeroed();
-    subkey.expose_mut().copy_from_slice(subkey_raw.as_slice());
     let bound_aad = kdf::sha3_256_lp(&[AAD_DOMAIN, aad, commit_tag]);
     (subkey, bound_aad)
+}
+
+/// Reject plaintexts whose ciphertext would exceed [`MAX_ENVELOPE_PAYLOAD`].
+fn check_plaintext_len(len: usize) -> Result<()> {
+    if len > MAX_ENVELOPE_PAYLOAD.saturating_sub(MIN_CIPHERTEXT_LEN) {
+        return Err(QryptonError::LimitExceeded);
+    }
+    Ok(())
+}
+
+/// Encrypt `body` in place under the per-nonce subkey bound to `commit_tag` and return the
+/// detached Poly1305 tag. If the primitive reports a failure, `body` is wiped first.
+fn encrypt_body_in_place(
+    key: &QryptonAeadKey,
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    commit_tag: &[u8; COMMIT_TAG_LEN],
+    body: &mut [u8],
+) -> Result<Tag> {
+    let (subkey, bound_aad) = derive_subkey_and_aad(key, nonce, aad, commit_tag);
+    let cipher = XChaCha20Poly1305::new(subkey.expose().into());
+    cipher
+        .encrypt_inout_detached(&(*nonce).into(), &bound_aad, (&mut *body).into())
+        .map_err(|_| {
+            body.zeroize();
+            QryptonError::CryptoFailure
+        })
 }
 
 /// Encrypt and authenticate `plaintext` under `key`, consuming the single-use `nonce`.
@@ -110,24 +135,59 @@ pub fn encrypt(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<QryptonCiphertext> {
-    let max_pt = MAX_ENVELOPE_PAYLOAD.saturating_sub(MIN_CIPHERTEXT_LEN);
-    if plaintext.len() > max_pt {
-        return Err(QryptonError::LimitExceeded);
-    }
+    check_plaintext_len(plaintext.len())?;
 
     let nonce_bytes = nonce.into_bytes();
     let commit_tag = derive_commit_tag(key, &nonce_bytes, aad);
-    let (subkey, bound_aad) = derive_subkey_and_aad(key, &nonce_bytes, aad, &commit_tag);
 
-    let cipher = XChaCha20Poly1305::new(subkey.expose().into());
     let mut body = Vec::with_capacity(plaintext.len().saturating_add(AEAD_TAG_LEN));
     body.extend_from_slice(plaintext);
-
-    cipher
-        .encrypt_in_place(&nonce_bytes.into(), &bound_aad, &mut body)
-        .map_err(|_| QryptonError::CryptoFailure)?;
+    let tag = encrypt_body_in_place(key, &nonce_bytes, aad, &commit_tag, &mut body)?;
+    body.extend_from_slice(tag.as_slice());
 
     Ok(QryptonCiphertext::from_parts(nonce_bytes, commit_tag, body))
+}
+
+/// [`encrypt`], but appending the canonical wire encoding (`nonce || commit_tag || body`)
+/// straight onto `out` and encrypting in place there.
+///
+/// Every framed format in this crate ends in an AEAD ciphertext, so building the frame this way
+/// needs exactly one copy of the plaintext instead of a ciphertext object, its serialization,
+/// and the final frame. On error `out` is restored to its original length.
+pub(crate) fn encrypt_into(
+    key: &QryptonAeadKey,
+    nonce: QryptonNonce,
+    plaintext: &[u8],
+    aad: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    check_plaintext_len(plaintext.len())?;
+
+    let nonce_bytes = nonce.into_bytes();
+    let commit_tag = derive_commit_tag(key, &nonce_bytes, aad);
+
+    // Reserve up front so the tag is appended without reallocating a buffer that holds data.
+    let start = out.len();
+    out.reserve(plaintext.len().saturating_add(MIN_CIPHERTEXT_LEN));
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&commit_tag);
+    let body_start = out.len();
+    out.extend_from_slice(plaintext);
+
+    let body = out
+        .get_mut(body_start..)
+        .ok_or(QryptonError::CryptoFailure)?;
+    match encrypt_body_in_place(key, &nonce_bytes, aad, &commit_tag, body) {
+        Ok(tag) => {
+            out.extend_from_slice(tag.as_slice());
+            Ok(())
+        }
+        Err(err) => {
+            // The plaintext copy was already wiped by `encrypt_body_in_place`.
+            out.truncate(start);
+            Err(err)
+        }
+    }
 }
 
 /// Decrypt and authenticate `ciphertext` under `key` and `aad`.
@@ -144,15 +204,61 @@ pub fn decrypt(
     ciphertext: &QryptonCiphertext,
     aad: &[u8],
 ) -> Result<QryptonPlaintext> {
-    if ciphertext.body().len() < AEAD_TAG_LEN {
+    decrypt_body(
+        key,
+        ciphertext.nonce(),
+        ciphertext.commit_tag(),
+        Zeroizing::new(ciphertext.body().to_vec()),
+        aad,
+    )
+}
+
+/// [`decrypt`] for a ciphertext the caller no longer needs: the body is decrypted in place
+/// and becomes the returned plaintext buffer, so no second copy of it is ever made.
+pub(crate) fn decrypt_owned(
+    key: &QryptonAeadKey,
+    ciphertext: QryptonCiphertext,
+    aad: &[u8],
+) -> Result<QryptonPlaintext> {
+    let (nonce, commit_tag, body) = ciphertext.into_parts();
+    decrypt_body(key, &nonce, &commit_tag, Zeroizing::new(body), aad)
+}
+
+/// [`decrypt_owned`] that additionally requires the wire nonce to equal `expected_nonce`, for
+/// formats whose nonce is derived deterministically by a ratchet rather than chosen by the
+/// sender. Both checks always run, and either failing yields the same
+/// [`QryptonError::AuthenticationFailed`].
+pub(crate) fn decrypt_expecting_nonce(
+    key: &QryptonAeadKey,
+    ciphertext: QryptonCiphertext,
+    expected_nonce: &QryptonNonce,
+    aad: &[u8],
+) -> Result<QryptonPlaintext> {
+    let nonce_ok = ciphertext
+        .nonce()
+        .as_slice()
+        .ct_eq(expected_nonce.as_bytes().as_slice());
+    let dec_res = decrypt_owned(key, ciphertext, aad);
+    match (bool::from(nonce_ok), dec_res) {
+        (true, Ok(pt)) => Ok(pt),
+        _ => Err(QryptonError::AuthenticationFailed),
+    }
+}
+
+/// Shared decryption core: decrypts `buf` (`ciphertext || poly1305_tag`) in place.
+fn decrypt_body(
+    key: &QryptonAeadKey,
+    nonce_bytes: &[u8; NONCE_LEN],
+    wire_commit: &[u8; COMMIT_TAG_LEN],
+    mut buf: Zeroizing<Vec<u8>>,
+    aad: &[u8],
+) -> Result<QryptonPlaintext> {
+    if buf.len() < AEAD_TAG_LEN {
         return Err(QryptonError::AuthenticationFailed);
     }
 
-    let nonce_bytes = ciphertext.nonce();
-    let wire_commit = ciphertext.commit_tag();
-    let expected_commit = derive_commit_tag(key, nonce_bytes, aad);
-
     // 1. Constant-time 256-bit CMT-4 key-commitment verification.
+    let expected_commit = derive_commit_tag(key, nonce_bytes, aad);
     let commit_ok = expected_commit.as_slice().ct_eq(wire_commit.as_slice());
 
     // 2. Bind the wire `commit_tag` into `subkey` and `bound_aad` so any tampered commitment tag
@@ -161,7 +267,6 @@ pub fn decrypt(
     //    wire format 100% unchanged for valid ciphertexts).
     let (subkey, bound_aad) = derive_subkey_and_aad(key, nonce_bytes, aad, wire_commit);
     let cipher = XChaCha20Poly1305::new(subkey.expose().into());
-    let mut buf = Zeroizing::new(ciphertext.body().to_vec());
     let dec_res = cipher.decrypt_in_place(&(*nonce_bytes).into(), &bound_aad, &mut *buf);
     let aead_ok = Choice::from(u8::from(dec_res.is_ok()));
 
@@ -188,8 +293,9 @@ pub fn seal(
     rng: &mut QryptonRng,
 ) -> Result<Vec<u8>> {
     let nonce = QryptonNonce::generate(rng)?;
-    let ct = encrypt(key, nonce, plaintext, aad)?;
-    Ok(ct.to_bytes())
+    let mut wire = Vec::new();
+    encrypt_into(key, nonce, plaintext, aad, &mut wire)?;
+    Ok(wire)
 }
 
 /// Misuse-resistant one-shot AEAD decryption from canonical wire bytes produced by [`seal`].
@@ -201,7 +307,7 @@ pub fn seal(
 /// Propagates length, limit, or [`QryptonError::AuthenticationFailed`] errors.
 pub fn open(key: &QryptonAeadKey, ciphertext_wire: &[u8], aad: &[u8]) -> Result<QryptonPlaintext> {
     let ct = QryptonCiphertext::from_bytes(ciphertext_wire)?;
-    decrypt(key, &ct, aad)
+    decrypt_owned(key, ct, aad)
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +387,7 @@ impl StreamHeader {
             .try_into()
             .map_err(|_| QryptonError::InvalidLength)?;
         let chunk_size = u32::from_be_bytes(chunk_arr);
-        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        if !chunk_size_in_range(chunk_size) {
             return Err(QryptonError::InvalidEncoding);
         }
         let (salt_slice, rsvd_slice) = rest.split_at(NONCE_LEN);
@@ -349,8 +455,7 @@ fn advance_stream_chunk(
     let chunk_nonce = QryptonNonce::try_from_slice(nonce_slice)?;
 
     // Overwrite and zeroize old chain key (forward secrecy within the stream).
-    let mut next_chain = SecretBytes::<32>::zeroed();
-    next_chain.expose_mut().copy_from_slice(next_chain_slice);
+    let next_chain = SecretBytes::<32>::try_from_slice(next_chain_slice)?;
     chain_key.zeroize();
     *chain_key = next_chain;
 
@@ -389,7 +494,7 @@ impl StreamEncryptor {
         chunk_size: u32,
         rng: &mut QryptonRng,
     ) -> Result<(Self, [u8; STREAM_HEADER_LEN])> {
-        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        if !chunk_size_in_range(chunk_size) {
             return Err(QryptonError::InvalidEncoding);
         }
         let salt = *rng.bytes::<NONCE_LEN>()?;
@@ -444,6 +549,14 @@ impl StreamEncryptor {
         if plaintext.len() > self.chunk_size as usize {
             return Err(QryptonError::LimitExceeded);
         }
+        let ct_len = plaintext
+            .len()
+            .checked_add(MIN_CIPHERTEXT_LEN)
+            .ok_or(QryptonError::LimitExceeded)?;
+        let ct_len_be = u32::try_from(ct_len)
+            .map_err(|_| QryptonError::LimitExceeded)?
+            .to_be_bytes();
+
         let (chunk_key, chunk_nonce, chunk_aad) = advance_stream_chunk(
             &mut self.chain_key,
             &self.header_bytes,
@@ -456,14 +569,10 @@ impl StreamEncryptor {
             .checked_add(1)
             .ok_or(QryptonError::LimitExceeded)?;
 
-        let ct = encrypt(&chunk_key, chunk_nonce, plaintext, &chunk_aad)?;
-        let ct_bytes = ct.to_bytes();
-        let ct_len = u32::try_from(ct_bytes.len()).map_err(|_| QryptonError::LimitExceeded)?;
-
-        let mut frame = Vec::with_capacity(STREAM_CHUNK_PREFIX_LEN.saturating_add(ct_bytes.len()));
+        let mut frame = Vec::with_capacity(STREAM_CHUNK_PREFIX_LEN.saturating_add(ct_len));
         frame.push(u8::from(is_final));
-        frame.extend_from_slice(&ct_len.to_be_bytes());
-        frame.extend_from_slice(&ct_bytes);
+        frame.extend_from_slice(&ct_len_be);
+        encrypt_into(&chunk_key, chunk_nonce, plaintext, &chunk_aad, &mut frame)?;
         Ok(frame)
     }
 }
@@ -576,9 +685,9 @@ impl StreamDecryptor {
 
         let ct = QryptonCiphertext::from_bytes(ct_slice)?;
 
-        // Derive chunk key/nonce without mutating state until authentication succeeds?
-        // Actually advancing on authentication failure invalidates the stream anyway;
-        // zeroizing on failure guarantees a poisoned decryptor can never be reused.
+        // The chain key advances before the chunk is authenticated. That is deliberate: a
+        // failed chunk poisons the decryptor and wipes the chain key below, so there is no
+        // state worth rolling back to.
         let (chunk_key, expected_nonce, chunk_aad) = advance_stream_chunk(
             &mut self.chain_key,
             &self.header_bytes,
@@ -587,15 +696,9 @@ impl StreamDecryptor {
             is_final,
         )?;
 
-        // Verify the chunk's wire nonce matches the ratcheted chunk_nonce in constant time.
-        let nonce_ok = ct
-            .nonce()
-            .as_slice()
-            .ct_eq(expected_nonce.as_bytes().as_slice());
-        let dec_res = decrypt(&chunk_key, &ct, &chunk_aad);
-
-        match (bool::from(nonce_ok), dec_res) {
-            (true, Ok(pt)) => {
+        // The wire nonce must equal the ratcheted chunk nonce (compared in constant time).
+        match decrypt_expecting_nonce(&chunk_key, ct, &expected_nonce, &chunk_aad) {
+            Ok(pt) => {
                 if pt.len() > self.chunk_size as usize {
                     self.state = StreamState::Poisoned;
                     self.chain_key.zeroize();
@@ -615,7 +718,7 @@ impl StreamDecryptor {
                 }
                 Ok((pt, is_final))
             }
-            _ => {
+            Err(_) => {
                 // Permanently poison the stream on any authentication failure so neither
                 // `decrypt_next` nor `finish` can ever succeed afterwards.
                 self.state = StreamState::Poisoned;
@@ -714,6 +817,13 @@ pub fn encrypt_stream<R: Read, W: Write>(
 /// Rejects truncated streams (missing final chunk) AND streams with trailing bytes after
 /// the final chunk. Returns total plaintext bytes written.
 ///
+/// # Partial output on error
+/// STREAM is an *online* scheme: each chunk is written to `writer` as soon as that chunk
+/// authenticates, before the rest of the stream has been seen. If this function returns an
+/// error, `writer` may therefore already hold a genuine but incomplete prefix of the
+/// plaintext. Treat the output as valid only when `Ok` is returned, and discard it otherwise
+/// (for example by writing to a temporary file that is renamed into place on success).
+///
 /// # Errors
 /// Propagates header, length, authentication, state, or I/O errors.
 pub fn decrypt_stream<R: Read, W: Write>(
@@ -723,15 +833,12 @@ pub fn decrypt_stream<R: Read, W: Write>(
     writer: &mut W,
 ) -> Result<u64> {
     let mut hdr = [0u8; STREAM_HEADER_LEN];
-    reader.read_exact(&mut hdr).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            QryptonError::InvalidLength
-        } else {
-            QryptonError::Io
-        }
-    })?;
+    read_exact_or_truncated(reader, &mut hdr)?;
     let mut dec = StreamDecryptor::new(key, &hdr, aad)?;
 
+    // One ciphertext frame buffer for the whole stream. It is only resized when a chunk's
+    // length differs from the previous one, i.e. normally just for the final chunk.
+    let mut frame: Vec<u8> = Vec::new();
     let mut total: u64 = 0;
     loop {
         let mut prefix = [0u8; STREAM_CHUNK_PREFIX_LEN];
@@ -756,16 +863,13 @@ pub fn decrypt_stream<R: Read, W: Write>(
             return Err(QryptonError::InvalidLength);
         }
 
-        let mut frame = vec![0u8; STREAM_CHUNK_PREFIX_LEN.saturating_add(ct_len)];
-        let (p_dst, ct_dst) = frame.split_at_mut(STREAM_CHUNK_PREFIX_LEN);
+        // Every byte of the frame is overwritten below, so stale contents never matter.
+        frame.resize(STREAM_CHUNK_PREFIX_LEN.saturating_add(ct_len), 0);
+        let (p_dst, ct_dst) = frame
+            .split_at_mut_checked(STREAM_CHUNK_PREFIX_LEN)
+            .ok_or(QryptonError::InvalidState)?;
         p_dst.copy_from_slice(&prefix);
-        reader.read_exact(ct_dst).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                QryptonError::InvalidLength
-            } else {
-                QryptonError::Io
-            }
-        })?;
+        read_exact_or_truncated(reader, ct_dst)?;
 
         let (pt, is_final) = dec.decrypt_next(&frame)?;
         writer.write_all(pt.as_slice())?;
@@ -784,6 +888,24 @@ pub fn decrypt_stream<R: Read, W: Write>(
             return Ok(total);
         }
     }
+}
+
+/// `true` if `chunk_size` lies within [`MIN_CHUNK_SIZE`]`..=`[`MAX_CHUNK_SIZE`].
+pub(crate) fn chunk_size_in_range(chunk_size: u32) -> bool {
+    (MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size)
+}
+
+/// Fill `buf` completely from `reader`, reporting input that ends early as
+/// [`QryptonError::InvalidLength`] (truncated wire data) and every other failure as
+/// [`QryptonError::Io`].
+pub(crate) fn read_exact_or_truncated<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
+    reader.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            QryptonError::InvalidLength
+        } else {
+            QryptonError::Io
+        }
+    })
 }
 
 /// Fill `buf` as much as possible until either `buf` is full or `reader` hits EOF.

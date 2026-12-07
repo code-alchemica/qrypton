@@ -22,7 +22,7 @@ use qrypton::sig::root::{
     SlhDsa256sSigningKey, SlhDsa256sVerifyingKey,
 };
 use qrypton::sig::{self, SIGNATURE_LEN, SIGNING_SEED_LEN, VERIFYING_KEY_LEN};
-use qrypton::types::{KEY_LEN, QryptonAeadKey, QryptonCiphertext, QryptonNonce};
+use qrypton::types::{KEY_LEN, QryptonAeadKey};
 use qrypton::{
     QryptonError, QryptonKemCiphertext, QryptonPlaintext, QryptonPublicKey, QryptonRng,
     QryptonSecretKey, QryptonSignature, QryptonSigningKey, QryptonVerifyingKey, harden_process,
@@ -285,6 +285,30 @@ unsafe fn write_out_handle<T>(dst: *mut *mut T, val: T) -> Result<(), QryptonSta
     Ok(())
 }
 
+/// Write `value` through an optional `u64` out-parameter; a NULL `dst` is a no-op.
+///
+/// The file APIs call this with `0` before validating anything else so a caller never
+/// reads a stale byte count after an early failure.
+unsafe fn write_optional_u64(dst: *mut u64, value: u64) {
+    // SAFETY: Caller guarantees `dst` is either NULL or uniquely points to a writable `u64`.
+    if let Some(slot) = unsafe { dst.as_mut() } {
+        *slot = value;
+    }
+}
+
+/// Zeroize (via the handle's `Drop`) and free an opaque handle created by
+/// [`write_out_handle`]. A NULL `handle` is a no-op, and a panicking destructor is
+/// contained so it can never unwind across the C ABI.
+unsafe fn free_handle<T>(handle: *mut T) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: Caller guarantees a non-NULL `handle` came from `Box::into_raw`
+            // and has not been freed or consumed already.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    }));
+}
+
 unsafe fn cstr_to_path(ptr: *const c_char) -> Result<PathBuf, QryptonStatus> {
     if ptr.is_null() {
         return Err(QRYPTON_ERR_NULL_POINTER);
@@ -487,10 +511,7 @@ unsafe fn run_file_stream<F>(
 where
     F: FnOnce(&mut ZeroizingBufReader<File>, &mut ZeroizingBufWriter<File>) -> qrypton::Result<u64>,
 {
-    if !out_bytes_processed.is_null() {
-        let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-        *slot = 0;
-    }
+    unsafe { write_optional_u64(out_bytes_processed, 0) };
 
     let in_path = unsafe { cstr_to_path(input_path)? };
     let out_path = unsafe { cstr_to_path(output_path)? };
@@ -559,10 +580,7 @@ where
     std::fs::rename(&tmp_path, &out_path).map_err(|_| QRYPTON_ERR_IO)?;
     guard.disarm();
 
-    if !out_bytes_processed.is_null() {
-        let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-        *slot = bytes;
-    }
+    unsafe { write_optional_u64(out_bytes_processed, bytes) };
     Ok(())
 }
 
@@ -573,7 +591,10 @@ where
 /// Return NUL-terminated static semantic version string.
 #[unsafe(no_mangle)]
 pub extern "C" fn qrypton_version() -> *const c_char {
-    c"0.1.1".as_ptr()
+    // Derived from `Cargo.toml` so a release bump cannot leave the ABI reporting a stale version.
+    concat!(env!("CARGO_PKG_VERSION"), "\0")
+        .as_ptr()
+        .cast::<c_char>()
 }
 
 /// Return NUL-terminated static, log-safe message for a status code.
@@ -693,12 +714,8 @@ pub unsafe extern "C" fn qrypton_rng_fill(
 /// `rng` must be NULL or a handle previously returned by [`qrypton_rng_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_rng_free(rng: *mut QryptonRngHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !rng.is_null() {
-            // SAFETY: Handle came from `Box::into_raw`.
-            drop(unsafe { Box::from_raw(rng) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(rng) };
 }
 
 // ---------------------------------------------------------------------------
@@ -864,11 +881,8 @@ pub unsafe extern "C" fn qrypton_kem_decapsulate(
 /// `sk` must be NULL or a handle returned by this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_kem_secret_free(sk: *mut QryptonKemSecretKeyHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !sk.is_null() {
-            drop(unsafe { Box::from_raw(sk) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(sk) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,11 +1064,8 @@ pub unsafe extern "C" fn qrypton_sig_verify(
 /// `sk` must be NULL or a handle returned by this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_sig_secret_free(sk: *mut QryptonSigningKeyHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !sk.is_null() {
-            drop(unsafe { Box::from_raw(sk) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(sk) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,11 +1223,8 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256f_verify(
 /// `sk` must be NULL or a handle returned by this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_slh_dsa_256f_secret_free(sk: *mut QryptonSlhDsa256fKeyHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !sk.is_null() {
-            drop(unsafe { Box::from_raw(sk) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(sk) };
 }
 
 /// Generate a fresh FIPS 205 `SLH-DSA-SHAKE-256s` signing keypair.
@@ -1370,11 +1378,8 @@ pub unsafe extern "C" fn qrypton_slh_dsa_256s_verify(
 /// `sk` must be NULL or a handle returned by this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_slh_dsa_256s_secret_free(sk: *mut QryptonSlhDsa256sKeyHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !sk.is_null() {
-            drop(unsafe { Box::from_raw(sk) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(sk) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1472,14 +1477,8 @@ pub unsafe extern "C" fn qrypton_aead_encrypt(
         let pt = unsafe { slice_from_raw(plaintext, plaintext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
 
-        let nonce = QryptonNonce::generate(&mut rng_h.0).map_err(map_err)?;
-        let ct = aead::encrypt(&key_h.0, nonce, pt, aad_s).map_err(map_err)?;
-        unsafe {
-            write_buffer(
-                out_ciphertext,
-                QryptonBuffer::from_vec(ct.to_bytes(), false),
-            )
-        }
+        let wire = aead::seal(&key_h.0, pt, aad_s, &mut rng_h.0).map_err(map_err)?;
+        unsafe { write_buffer(out_ciphertext, QryptonBuffer::from_vec(wire, false)) }
     })
 }
 
@@ -1502,8 +1501,7 @@ pub unsafe extern "C" fn qrypton_aead_decrypt(
         let ct_s = unsafe { slice_from_raw(ciphertext, ciphertext_len)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
 
-        let ct = QryptonCiphertext::from_bytes(ct_s).map_err(map_err)?;
-        let pt = aead::decrypt(&key_h.0, &ct, aad_s).map_err(map_err)?;
+        let pt = aead::open(&key_h.0, ct_s, aad_s).map_err(map_err)?;
         unsafe { write_secret_plaintext(out_plaintext, pt) }
     })
 }
@@ -1514,11 +1512,8 @@ pub unsafe extern "C" fn qrypton_aead_decrypt(
 /// `key` must be NULL or a handle returned by this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_aead_key_free(key: *mut QryptonAeadKeyHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !key.is_null() {
-            drop(unsafe { Box::from_raw(key) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(key) };
 }
 
 /// Encrypt a file in constant `O(chunk_size)` RAM using symmetric key-committing STREAM AEAD.
@@ -1537,10 +1532,7 @@ pub unsafe extern "C" fn qrypton_aead_encrypt_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if !out_bytes_processed.is_null() {
-            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-            *slot = 0;
-        }
+        unsafe { write_optional_u64(out_bytes_processed, 0) };
         let key_h = unsafe { ref_from_raw(key)? };
         let rng_h = unsafe { mut_from_raw(rng)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1568,10 +1560,7 @@ pub unsafe extern "C" fn qrypton_aead_decrypt_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if !out_bytes_processed.is_null() {
-            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-            *slot = 0;
-        }
+        unsafe { write_optional_u64(out_bytes_processed, 0) };
         let key_h = unsafe { ref_from_raw(key)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
         unsafe {
@@ -1852,10 +1841,7 @@ pub unsafe extern "C" fn qrypton_seal_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if !out_bytes_processed.is_null() {
-            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-            *slot = 0;
-        }
+        unsafe { write_optional_u64(out_bytes_processed, 0) };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
@@ -1884,10 +1870,7 @@ pub unsafe extern "C" fn qrypton_open_file(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if !out_bytes_processed.is_null() {
-            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-            *slot = 0;
-        }
+        unsafe { write_optional_u64(out_bytes_processed, 0) };
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
         let aad_s = unsafe { slice_from_raw(aad, aad_len)? };
         unsafe {
@@ -1915,10 +1898,7 @@ pub unsafe extern "C" fn qrypton_seal_file_authenticated(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if !out_bytes_processed.is_null() {
-            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-            *slot = 0;
-        }
+        unsafe { write_optional_u64(out_bytes_processed, 0) };
         let sk_h = unsafe { ref_from_raw(sender_sk)? };
         let pk_s = unsafe { slice_from_raw(recipient_pk, PUBLIC_KEY_LEN)? };
         let pk = QryptonPublicKey::from_bytes(pk_s).map_err(map_err)?;
@@ -1949,10 +1929,7 @@ pub unsafe extern "C" fn qrypton_open_file_authenticated(
     out_bytes_processed: *mut u64,
 ) -> QryptonStatus {
     ffi_guard(|| {
-        if !out_bytes_processed.is_null() {
-            let slot = unsafe { mut_from_raw(out_bytes_processed)? };
-            *slot = 0;
-        }
+        unsafe { write_optional_u64(out_bytes_processed, 0) };
         let vk_s = unsafe { slice_from_raw(sender_vk, VERIFYING_KEY_LEN)? };
         let vk = QryptonVerifyingKey::from_bytes(vk_s).map_err(map_err)?;
         let sk_h = unsafe { ref_from_raw(recipient_sk)? };
@@ -2069,11 +2046,8 @@ pub unsafe extern "C" fn qrypton_session_pending_finish(
 /// `pending` must be NULL or a handle returned by [`qrypton_session_initiate`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_session_pending_free(pending: *mut QryptonPendingSessionHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !pending.is_null() {
-            drop(unsafe { Box::from_raw(pending) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(pending) };
 }
 
 /// Initiate a mutually authenticated hybrid PQ Double Ratchet session (Ed25519 + ML-DSA-87).
@@ -2198,11 +2172,8 @@ pub unsafe extern "C" fn qrypton_session_pending_auth_finish(
 pub unsafe extern "C" fn qrypton_session_pending_auth_free(
     pending: *mut QryptonPendingAuthSessionHandle,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !pending.is_null() {
-            drop(unsafe { Box::from_raw(pending) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(pending) };
 }
 
 /// Export the 32-byte transcript-bound session identifier.
@@ -2318,9 +2289,6 @@ pub unsafe extern "C" fn qrypton_session_decrypt(
 /// `session` must be NULL or a handle returned by this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qrypton_session_free(session: *mut QryptonSessionHandle) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !session.is_null() {
-            drop(unsafe { Box::from_raw(session) });
-        }
-    }));
+    // SAFETY: Forwarded caller contract (NULL or a live handle from this library).
+    unsafe { free_handle(session) };
 }

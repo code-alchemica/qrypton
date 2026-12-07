@@ -69,48 +69,65 @@ pub(crate) fn sha3_512_lp(parts: &[&[u8]]) -> [u8; 64] {
     h.finalize().into()
 }
 
-/// Zeroizing RFC 2104 HMAC-SHA3-512 over a slice of message fragments.
+/// Zeroizing RFC 2104 HMAC-SHA3-512 keyed state: the key XORed into `ipad` and `opad`.
 ///
-/// Every intermediate (`key_block`, `ipad`, `opad`, `inner_digest`, `Sha3_512` state)
-/// is deterministically wiped on drop, including across panic unwinds.
-fn hmac_sha3_512_parts(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; SHA3_512_DIGEST_LEN]> {
-    let mut key_block = Zeroizing::new([0u8; SHA3_512_BLOCK_LEN]);
-    if key.len() <= SHA3_512_BLOCK_LEN {
-        if let Some(dst) = key_block.get_mut(..key.len()) {
-            dst.copy_from_slice(key);
+/// The pads are derived once per key and reused for every message MACed under it. They, the
+/// intermediate key block, every inner digest, and every `Sha3_512` state are
+/// deterministically wiped on drop, including across panic unwinds.
+struct HmacSha3_512 {
+    ipad: Zeroizing<[u8; SHA3_512_BLOCK_LEN]>,
+    opad: Zeroizing<[u8; SHA3_512_BLOCK_LEN]>,
+}
+
+impl HmacSha3_512 {
+    fn new(key: &[u8]) -> Self {
+        // RFC 2104: keys longer than one block are hashed first; shorter ones are zero-padded.
+        let mut key_block = Zeroizing::new([0u8; SHA3_512_BLOCK_LEN]);
+        if key.len() <= SHA3_512_BLOCK_LEN {
+            if let Some(dst) = key_block.get_mut(..key.len()) {
+                dst.copy_from_slice(key);
+            }
+        } else {
+            let mut hk = Sha3_512::new();
+            hk.update(key);
+            let hashed = Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(hk.finalize()));
+            if let Some(dst) = key_block.get_mut(..SHA3_512_DIGEST_LEN) {
+                dst.copy_from_slice(hashed.as_slice());
+            }
         }
-    } else {
-        let mut hk = Sha3_512::new();
-        hk.update(key);
-        let hashed = Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(hk.finalize()));
-        if let Some(dst) = key_block.get_mut(..SHA3_512_DIGEST_LEN) {
-            dst.copy_from_slice(hashed.as_slice());
+
+        let mut ipad = Zeroizing::new([0x36u8; SHA3_512_BLOCK_LEN]);
+        let mut opad = Zeroizing::new([0x5Cu8; SHA3_512_BLOCK_LEN]);
+        for ((i_dst, o_dst), &k_byte) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter())
+        {
+            *i_dst ^= k_byte;
+            *o_dst ^= k_byte;
         }
+        Self { ipad, opad }
     }
 
-    let mut ipad = Zeroizing::new([0x36u8; SHA3_512_BLOCK_LEN]);
-    let mut opad = Zeroizing::new([0x5Cu8; SHA3_512_BLOCK_LEN]);
-    for ((i_dst, o_dst), &k_byte) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter()) {
-        *i_dst ^= k_byte;
-        *o_dst ^= k_byte;
-    }
+    /// MAC the concatenation of `parts`.
+    fn mac<'a>(
+        &self,
+        parts: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Zeroizing<[u8; SHA3_512_DIGEST_LEN]> {
+        let mut inner = Sha3_512::new();
+        inner.update(self.ipad.as_slice());
+        for part in parts {
+            inner.update(part);
+        }
+        let inner_digest = Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(inner.finalize()));
 
-    let mut inner = Sha3_512::new();
-    inner.update(ipad.as_slice());
-    for part in parts {
-        inner.update(part);
+        let mut outer = Sha3_512::new();
+        outer.update(self.opad.as_slice());
+        outer.update(inner_digest.as_slice());
+        Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(outer.finalize()))
     }
-    let inner_digest = Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(inner.finalize()));
-
-    let mut outer = Sha3_512::new();
-    outer.update(opad.as_slice());
-    outer.update(inner_digest.as_slice());
-    Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(outer.finalize()))
 }
 
 /// RFC 5869 HKDF-Extract with SHA3-512 returning a zeroizing PRK.
 pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; SHA3_512_DIGEST_LEN]> {
-    hmac_sha3_512_parts(salt, &[ikm])
+    HmacSha3_512::new(salt).mac([ikm])
 }
 
 /// RFC 5869 HKDF-Expand with SHA3-512 over multi-part `info`, wiping all intermediate blocks.
@@ -123,50 +140,28 @@ pub(crate) fn hkdf_expand(
         out.zeroize();
         return Err(QryptonError::CryptoFailure);
     }
-    if out.is_empty() {
-        return Ok(());
-    }
 
+    // T(n) = HMAC(PRK, T(n-1) || info || n), with T(0) the empty string.
+    let hmac = HmacSha3_512::new(prk);
     let mut prev = Zeroizing::new([0u8; SHA3_512_DIGEST_LEN]);
     for (block_idx, dst_chunk) in out.chunks_mut(SHA3_512_DIGEST_LEN).enumerate() {
-        let counter_num = block_idx
+        let counter = [block_idx
             .checked_add(1)
             .and_then(|v| u8::try_from(v).ok())
+            .ok_or(QryptonError::CryptoFailure)?];
+        let prev_block: &[u8] = if block_idx == 0 { &[] } else { prev.as_slice() };
+
+        let block = hmac.mac(
+            core::iter::once(prev_block)
+                .chain(info.iter().copied())
+                .chain(core::iter::once(counter.as_slice())),
+        );
+
+        let src_slice = block
+            .get(..dst_chunk.len())
             .ok_or(QryptonError::CryptoFailure)?;
-        let counter = [counter_num];
-
-        let mut key_block = Zeroizing::new([0u8; SHA3_512_BLOCK_LEN]);
-        if let Some(dst) = key_block.get_mut(..SHA3_512_DIGEST_LEN) {
-            dst.copy_from_slice(prk);
-        }
-        let mut ipad = Zeroizing::new([0x36u8; SHA3_512_BLOCK_LEN]);
-        let mut opad = Zeroizing::new([0x5Cu8; SHA3_512_BLOCK_LEN]);
-        for ((i_dst, o_dst), &k_byte) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter())
-        {
-            *i_dst ^= k_byte;
-            *o_dst ^= k_byte;
-        }
-
-        let mut inner = Sha3_512::new();
-        inner.update(ipad.as_slice());
-        if block_idx > 0 {
-            inner.update(prev.as_slice());
-        }
-        for info_part in info {
-            inner.update(info_part);
-        }
-        inner.update(counter);
-        let inner_digest = Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(inner.finalize()));
-
-        let mut outer = Sha3_512::new();
-        outer.update(opad.as_slice());
-        outer.update(inner_digest.as_slice());
-        let block_out = Zeroizing::new(<[u8; SHA3_512_DIGEST_LEN]>::from(outer.finalize()));
-
-        let take = dst_chunk.len();
-        let src_slice = block_out.get(..take).ok_or(QryptonError::CryptoFailure)?;
         dst_chunk.copy_from_slice(src_slice);
-        prev.copy_from_slice(block_out.as_slice());
+        prev = block;
     }
     Ok(())
 }
