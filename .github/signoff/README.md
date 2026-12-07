@@ -9,7 +9,7 @@ pull-request comment, and verified by a workflow that runs from `main`.
 | :--- | :--- |
 | `crates/qrypton-signoff` | CLI that creates keys, signs and verifies sign-offs |
 | `.github/signoff/authorized_keys` | Public keys that may sign off, one GitHub account per line |
-| `.github/workflows/signoff-gate.yml` | Sets `qrypton/signoff` to `pending` on every pull request head and posts the signing command |
+| `.github/workflows/signoff-gate.yml` | Convenience only: sets `qrypton/signoff` to `pending` on every pull request head and posts the signing command |
 | `.github/workflows/signoff-verify.yml` | Verifies `/qrypton-signoff` comments and sets `qrypton/signoff` to `success` |
 | Repository ruleset on `main` | Requires the `qrypton/signoff` and `Rust core and FFI` checks, both reported by GitHub Actions |
 
@@ -66,6 +66,13 @@ stay recorded; a removed key cannot produce new ones.
 
 ## Limits
 
+* **The gate job is not the enforcement.** GitHub blocks `pull_request_target` on public
+  repositories by default, so `signoff-gate.yml` runs on `pull_request`, from the pull
+  request's own merge commit. It only posts the `pending` status and the instructions.
+  What blocks a merge is the ruleset, and the only workflow that reports `success` is
+  `signoff-verify.yml` on `main`. Pull requests from forks or Dependabot run that job
+  with a read-only token, so they get no `pending` status or instructions; they stay
+  blocked until signed off with the command above.
 * **The status is per commit.** GitHub attaches statuses to commits, not pull requests,
   so a sign-off recorded for a commit also satisfies another pull request with the same
   head commit and base.
